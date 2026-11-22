@@ -6,7 +6,7 @@ from operator import add, mul, neg, pow
 import mlx.core as mx
 import torch
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
-from torch.fx import map_arg
+from torch.fx import Node, map_arg
 
 from attention_fusion import fuse_attention, fused_attention
 
@@ -112,6 +112,37 @@ def _index_copy(x, dim, index, source):
     return mx.put_along_axis(x, indices, source, axis=dim)
 
 
+def _slice_index_copy(x, dim, index, source):
+    return mx.slice_update(x, source, index, axes=(dim % x.ndim,))
+
+
+def _is_single_slot_copy(node, index_bounds):
+    if len(node.args) != 4 or node.kwargs:
+        return False
+    dest_node, axis, index_node, source_node = node.args
+    if type(axis) is not int or not all(
+        isinstance(arg, Node) for arg in (dest_node, index_node, source_node)
+    ):
+        return False
+    if index_node not in index_bounds:
+        return False
+    dest, index, source = (
+        arg.meta.get("val") for arg in (dest_node, index_node, source_node)
+    )
+    if not all(isinstance(value, torch.Tensor) for value in (dest, index, source)):
+        return False
+    if not -dest.ndim <= axis < dest.ndim or index.shape != (1,) or index.dtype != torch.int64:
+        return False
+    axis %= dest.ndim
+    lower, upper = index_bounds[index_node]
+    # A dynamic slice can clamp its start, so only specialize an in-range index.
+    expected_shape = (*dest.shape[:axis], 1, *dest.shape[axis + 1:])
+    return (
+        0 <= lower < upper <= dest.shape[axis]
+        and source.shape == expected_shape and source.dtype == dest.dtype
+    )
+
+
 LOWERINGS = {
     fused_attention: fused_attention,
     "aten._assert_tensor_metadata.default": _assert_metadata,
@@ -153,7 +184,7 @@ def _lowering(node):
 class MlxForward:
     """Bind exported state once and replay the graph with flat MLX tensor inputs."""
 
-    def __init__(self, program, *, optimize_attention=True):
+    def __init__(self, program, *, optimize_attention=True, index_input_bounds=None):
         signature = program.graph_signature
         if program.range_constraints:
             raise UnsupportedGraphError("only fixed input shapes are supported")
@@ -201,6 +232,22 @@ class MlxForward:
                 converted[id(tensor)] = mx.array(tensor.detach().numpy())
             self.bound[node] = converted[id(tensor)]
 
+        # Half-open bounds for input values already checked by the caller.
+        bounds = {
+            self.inputs[position][0]: interval
+            for position, interval in (index_input_bounds or {}).items()
+        }
+        self.lowerings = {}
+        self.slice_update_count = 0
+        for node in self.nodes:
+            if node.op != "call_function":
+                continue
+            implementation = _lowering(node)
+            if implementation is _index_copy and _is_single_slot_copy(node, bounds):
+                implementation = _slice_index_copy
+                self.slice_update_count += 1
+            self.lowerings[node] = implementation
+
     def __call__(self, *inputs):
         if len(inputs) != len(self.inputs):
             raise ValueError(f"expected {len(self.inputs)} inputs, got {len(inputs)}")
@@ -215,7 +262,7 @@ class MlxForward:
                 args = map_arg(node.args, values.__getitem__)
                 kwargs = map_arg(node.kwargs, values.__getitem__)
                 try:
-                    values[node] = _lowering(node)(*args, **kwargs)
+                    values[node] = self.lowerings[node](*args, **kwargs)
                 except (UnsupportedGraphError, TypeError, KeyError, ValueError) as error:
                     raise UnsupportedGraphError(f"{node.name} ({node.target}): {error}") from error
             elif node.op == "output":
