@@ -28,7 +28,7 @@ class ActivePrefixTests(unittest.TestCase):
                 check=True, capture_output=True, text=True,
             )
             model = load_model(tiny_random=True, local_files_only=True)
-            masked = CachedDecoder(model, 24)
+            masked = CachedDecoder(model, 24, implicit_causal_prefill=False, optimize_bias=False)
             active, _ = load_decoder(artifact)
             expected, actual = masked.prefill(prompt), active.prefill(prompt)
             np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), atol=ATOL, rtol=RTOL)

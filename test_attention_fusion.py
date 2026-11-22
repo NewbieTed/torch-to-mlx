@@ -52,3 +52,29 @@ class AttentionFusionTests(unittest.TestCase):
 
     def test_leaves_other_softmax_axes_unchanged(self):
         self.compare(6, -2, 0)
+
+    def test_only_proven_causal_masks_use_implicit_attention(self):
+        class BufferedAttention(torch.nn.Module):
+            def __init__(self, mask):
+                super().__init__()
+                self.register_buffer("mask", mask, persistent=False)
+                self.attend = Attention(-1)
+
+            def forward(self, q, k, v):
+                return self.attend(q, k, v, self.mask)
+
+        generator = torch.Generator().manual_seed(17)
+        args = tuple(torch.randn(1, 2, 5, 64, generator=generator) for _ in range(3))
+        arrays = tuple(mx.array(tensor.numpy()) for tensor in args)
+        causal = torch.full((1, 1, 5, 5), -torch.inf).triu(1)
+        custom = causal.clone()
+        custom[..., 4, 0] = -torch.inf
+        for mask, count in ((causal, 1), (custom, 0)):
+            with self.subTest(causal_sites=count):
+                model = BufferedAttention(mask)
+                executor = MlxForward(torch.export.export(model, args))
+                self.assertEqual(executor.causal_attention_count, count)
+                (actual,) = executor(*arrays)
+                np.testing.assert_allclose(np.asarray(actual), model(*args).numpy(), atol=1e-5, rtol=1e-4)
+        runtime = MlxForward(torch.export.export(Attention(-1), (*args, causal)))
+        self.assertEqual(runtime.causal_attention_count, 0)

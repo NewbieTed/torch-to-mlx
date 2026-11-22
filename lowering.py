@@ -25,6 +25,11 @@ class UnsupportedGraphError(ValueError):
 
 
 def _linear(x, weight, bias=None):
+    w = mx.swapaxes(weight, -1, -2)
+    return mx.matmul(x, w) if bias is None else mx.addmm(bias, x, w)
+
+
+def _linear_unfused(x, weight, bias=None):
     result = mx.matmul(x, mx.swapaxes(weight, -1, -2))
     return result if bias is None else result + bias
 
@@ -163,6 +168,7 @@ class MlxForward:
 
     def __init__(
         self, program, *, optimize_attention=True, optimize_transformer=True, prefix_index_input=None,
+        optimize_bias=True,
     ):
         signature = program.graph_signature
         if program.range_constraints:
@@ -173,7 +179,17 @@ class MlxForward:
         graph = program.graph
         self.fused_attention_count = 0
         if optimize_attention:
-            graph, self.fused_attention_count = fuse_attention(graph)
+            buffers = {
+                spec.arg.name: (
+                    program.state_dict[spec.target] if spec.persistent else program.constants[spec.target]
+                )
+                for spec in signature.input_specs
+                if spec.kind in (InputKind.BUFFER, InputKind.CONSTANT_TENSOR)
+            }
+            graph, self.fused_attention_count = fuse_attention(graph, buffers)
+        self.causal_attention_count = sum(
+            node.target is fused_attention and node.args[-1] == "causal" for node in graph.nodes
+        )
         self.transformer_fusion_counts = {}
         if optimize_transformer:
             graph, self.transformer_fusion_counts = fuse_transformer_ops(graph)
@@ -191,6 +207,7 @@ class MlxForward:
         self.bound = {}
         self.inputs = []
         self.prefix_index_input = prefix_index_input
+        self.optimize_bias = optimize_bias
         placeholders = [node for node in self.nodes if node.op == "placeholder"]
         converted = {}
         for node, spec in zip(placeholders, signature.input_specs, strict=True):
@@ -241,6 +258,8 @@ class MlxForward:
                 kwargs = map_arg(node.kwargs, values.__getitem__)
                 try:
                     implementation = _prefix_select if node in self.prefix_selects else _lowering(node)
+                    if implementation is _linear and not self.optimize_bias:
+                        implementation = _linear_unfused
                     values[node] = implementation(*args, **kwargs)
                 except (UnsupportedGraphError, TypeError, KeyError, ValueError) as error:
                     raise UnsupportedGraphError(f"{node.name} ({node.target}): {error}") from error

@@ -10,7 +10,7 @@ from torch.fx import Node
 
 def fused_attention(query, key, value, scale, mask):
     result = mx.fast.scaled_dot_product_attention(query, key, value, scale=scale, mask=mask)
-    if mask is not None:
+    if isinstance(mask, mx.array):
         # Eager softmax produces NaNs for rows made entirely of negative infinity.
         fully_masked = mx.all(mask == -float("inf"), axis=-1, keepdims=True)
         result = mx.where(fully_masked, float("nan"), result)
@@ -118,9 +118,32 @@ def _match(node):
     return (query, key, value, float(scale), mask), matched
 
 
-def fuse_attention(graph):
+def fuse_attention(graph, constant_buffers=None):
     """Return a rewritten graph and the number of substituted attention sites."""
-    graph, counts = rewrite_graph(graph, ((_match, fused_attention),))
+    buffers = {} if constant_buffers is None else constant_buffers
+    causal = {}
+
+    def match_causal(node):
+        matched = _match(node)
+        if matched is None:
+            return None
+        (query, key, value, scale, mask), removed = matched
+        if mask is not None and mask.name in buffers and _shape(query)[-2] == _shape(key)[-2]:
+            if mask.name not in causal:
+                tensor = buffers[mask.name]
+                shape = tuple(tensor.shape)
+                causal[mask.name] = (
+                    tensor.dtype == torch.float32 and 2 <= tensor.ndim <= 4
+                    and all(dim == 1 for dim in shape[:-2]) and shape[-2] == shape[-1]
+                    and torch.equal(tensor, torch.full_like(tensor, -torch.inf).triu(1))
+                )
+            if causal[mask.name] and _shape(mask)[-2:] == (
+                _shape(query)[-2], _shape(key)[-2]
+            ):
+                return (query, key, value, scale, "causal"), removed
+        return matched
+
+    graph, counts = rewrite_graph(graph, ((match_causal, fused_attention),))
     return graph, counts[fused_attention.__name__]
 
 

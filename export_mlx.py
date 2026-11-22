@@ -22,6 +22,8 @@ def main():
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--no-attention-fusion", action="store_true")
     parser.add_argument("--no-transformer-fusion", action="store_true")
+    parser.add_argument("--explicit-prefill-mask", action="store_true", help="Pass a dense prefill mask")
+    parser.add_argument("--no-bias-fusion", action="store_true", help="Apply linear bias after matmul")
     parser.add_argument("--active-prefix", action="store_true", help="Try unmasked attention over populated cache slots")
     parser.add_argument("--prefix-decode-steps", type=int, default=31, help="Number of prefix lengths to save")
     args = parser.parse_args()
@@ -51,15 +53,23 @@ def main():
         decoder = CachedDecoder(
             model, args.capacity, optimize_attention=not args.no_attention_fusion,
             optimize_transformer=not args.no_transformer_fusion,
+            implicit_causal_prefill=not args.explicit_prefill_mask,
+            optimize_bias=not args.no_bias_fusion,
         )
-        prefill = decoder.export_prefill(prefill_inputs(prompt))
+        manifest["implicit_causal_prefill"] = decoder.implicit_causal_prefill
+        manifest["bias_fusion"] = decoder.optimize_bias
+        inputs = prefill_inputs(prompt, implicit_causal=decoder.implicit_causal_prefill)
+        prefill = decoder.export_prefill(inputs)
         manifest["prefill_fused_attention_sites"] = prefill.fused_attention_count
+        manifest["prefill_causal_attention_sites"] = prefill.causal_attention_count
         manifest["prefill_transformer_fusions"] = prefill.transformer_fusion_counts
         mx.export_function(
-            str(directory / "prefill.mlxfn"), prefill, *map(mx.array, prefill_inputs(prompt))
+            str(directory / "prefill.mlxfn"), prefill, *map(mx.array, inputs)
         )
         # Get the cache shapes via the actual prefill graph.
-        runtime = MlxDecoder(args.capacity, prefill_graph=prefill)
+        runtime = MlxDecoder(
+            args.capacity, prefill_graph=prefill, implicit_causal_prefill=decoder.implicit_causal_prefill,
+        )
         runtime.prefill(prompt)
         decoder.cache = runtime.cache
         del runtime, prefill

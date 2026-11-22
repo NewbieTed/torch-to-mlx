@@ -7,12 +7,15 @@ import mlx.core as mx
 import numpy as np
 
 
-def prefill_inputs(prompt):
+def prefill_inputs(prompt, *, implicit_causal=False):
     length = len(prompt)
+    tokens = np.array([prompt], dtype=np.int64), np.arange(length, dtype=np.int64)
+    if implicit_causal:
+        return tokens
     mask = np.zeros((1, 1, length, length), dtype=np.float32)
     rows, columns = np.triu_indices(length, 1)
     mask[..., rows, columns] = -np.inf
-    return np.array([prompt], dtype=np.int64), np.arange(length, dtype=np.int64), mask
+    return (*tokens, mask)
 
 
 def decode_inputs(token, position, capacity, *, active_prefix=False):
@@ -29,16 +32,17 @@ class MlxDecoder:
 
     def __init__(
         self, capacity, prefill_graph=None, decode_graph=None, *, sync_decode=False,
-        prefix_position_range=None,
+        prefix_position_range=None, implicit_causal_prefill=False,
     ):
         self.capacity = capacity
         self.prefill_graph = prefill_graph
         self.decode_graph = decode_graph
         self.sync_decode = sync_decode
         self.prefix_position_range = prefix_position_range
+        self.implicit_causal_prefill = implicit_causal_prefill
 
     def prefill(self, prompt):
-        inputs = prefill_inputs(prompt)
+        inputs = prefill_inputs(prompt, implicit_causal=self.implicit_causal_prefill)
         logits, *cache = self.prefill_graph(*map(mx.array, inputs))
         self.cache = [
             mx.pad(tensor, [(0, 0), (0, 0), (0, self.capacity - len(prompt)), (0, 0)])
@@ -72,5 +76,6 @@ def load_decoder(directory, *, sync_decode=False):
         mx.import_function(str(directory / "decode.mlxfn")),
         sync_decode=sync_decode,
         prefix_position_range=metadata.get("prefix_position_range"),
+        implicit_causal_prefill=metadata.get("implicit_causal_prefill", False),
     )
     return decoder, metadata

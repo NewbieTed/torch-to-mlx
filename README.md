@@ -279,3 +279,35 @@ seven warmed trials per session and switched run order for the second session.
 The prefix traces attended to 129–159 slots in both cases. All runs produced
 the same 32 token IDs, and the saved files were each about 3.7 GiB per build.
 Export and loading time were excluded.
+
+### Implicit causal prefill and biased projections
+
+New Qwen exports supply the fixed prefill mask as a graph constant. The
+attention matcher verifies that it is exactly zero on and below the diagonal
+and negative infinity above it, with matching query and key lengths. It
+then uses MLX's built-in causal attention mode. Runtime-provided masks and
+other constant masks keep their original behavior.
+
+Biased linear operators use `mx.addmm` to combine the projection and
+bias. Unbiased linear operators use regular matrix multiplication.
+For comparisons, `--explicit-prefill-mask` passes the dense mask again and
+`--no-bias-fusion` restores the separate matrix multiply and bias addition.
+These flags can be used independently.
+
+| 128 prompt tokens, 32 generated tokens | Median first token | Median decode |
+| --- | ---: | ---: |
+| Original mask and bias lowering | 23.84 ms | 107.3 tokens/s |
+| Implicit causal prefill only | 23.79 ms | 107.5 tokens/s |
+| Fused biased projections only | 24.03 ms | 108.7 tokens/s |
+| Both changes | 23.35 ms | 111.0 tokens/s |
+
+Each build used active-prefix decode and the same 256-slot cache. Values
+summarize two sessions in reversed order with nine timed trials per session.
+All builds generated identical tokens. The combined saved build matched
+PyTorch on all 32 tokens with a maximum absolute logit error of `0.000127316`.
+
+At 1,024 prompt tokens, with bias fusion enabled on both sides, a repeat
+measurement with ten alternating pairs put median first-token latency at
+145.0 ms for the explicit mask and 130.2 ms for implicit causal attention.
+The median paired latency change was −7.6%. Some runs showed large latency
+spikes, and a separate session-based run was inconclusive.
