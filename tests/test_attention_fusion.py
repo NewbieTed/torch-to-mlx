@@ -6,7 +6,7 @@ import mlx.core as mx
 import numpy as np
 import torch
 
-from lowering import MlxForward
+from torch_to_mlx.graph.executor import MlxForward
 
 
 class Attention(torch.nn.Module):

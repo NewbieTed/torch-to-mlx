@@ -1,0 +1,62 @@
+
+"""Shared FX pattern matching and graph replacement helpers."""
+
+from copy import deepcopy
+
+import torch
+from torch.fx import Node
+
+
+def op(node, target, *arities):
+    return (
+        isinstance(node, Node) and node.op == "call_function"
+        and str(node.target) == "aten." + target
+        and len(node.args) in arities and not node.kwargs
+    )
+
+
+def tensor_shape(node):
+    value = node.meta.get("val") if isinstance(node, Node) else None
+    if isinstance(value, torch.Tensor) and value.dtype == torch.float32:
+        shape = tuple(value.shape)
+        if all(type(dim) is int and dim > 0 for dim in shape):
+            return shape
+    return None
+
+
+def rewrite_graph(graph, rules):
+    """Replace recognized expressions and keep intermediate nodes with other users."""
+    graph = deepcopy(graph)
+    counts = {replacement.__name__: 0 for _, replacement in rules}
+    for node in tuple(graph.nodes):
+        if not node.users:
+            continue
+        for matcher, implementation in rules:
+            match = matcher(node)
+            if match is not None:
+                break
+        else:
+            continue
+        inputs, matched = match
+        with graph.inserting_before(node):
+            replacement = graph.call_function(implementation, inputs)
+            replacement.meta = node.meta.copy()
+        node.replace_all_uses_with(replacement)
+        graph.erase_node(node)
+        for original in dict.fromkeys(matched):
+            for user in tuple(original.users):
+                # Export can emit this redundant assertion before an identity cast.
+                if (
+                    str(user.target) == "aten._assert_tensor_metadata.default"
+                    and user.args == (original,) and not user.users
+                    and user.kwargs == {
+                        "dtype": torch.float32, "device": torch.device("cpu"), "layout": torch.strided
+                    }
+                    and tensor_shape(original) is not None
+                ):
+                    graph.erase_node(user)
+            if not original.users:
+                graph.erase_node(original)
+        counts[implementation.__name__] += 1
+    graph.lint()
+    return graph, counts

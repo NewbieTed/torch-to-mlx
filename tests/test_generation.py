@@ -5,8 +5,8 @@ from unittest.mock import patch
 
 import torch
 
-from forward import TOKEN_IDS, load_model
-from generate import generate_greedy
+from torch_to_mlx.models.qwen2 import TOKEN_IDS, load_model
+from torch_to_mlx.conversion.generation import generate_greedy
 
 
 class GenerationTests(unittest.TestCase):
@@ -67,7 +67,7 @@ class GenerationTests(unittest.TestCase):
         self.assertIsNone(result.max_logit_error)
 
     def test_zero_tokens_skips_export_and_gpu(self):
-        with patch("generate.check_metal_gpu") as probe, patch("torch.export.export") as export:
+        with patch("torch_to_mlx.conversion.generation.check_metal_gpu") as probe, patch("torch.export.export") as export:
             result = generate_greedy(self.model, [17], max_new_tokens=0)
         self.assertEqual(result.token_ids, [])
         probe.assert_not_called()

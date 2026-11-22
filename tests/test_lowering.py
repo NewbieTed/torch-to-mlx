@@ -6,7 +6,7 @@ import mlx.core as mx
 import numpy as np
 import torch
 
-from lowering import _slice, UnsupportedGraphError
+from torch_to_mlx.graph.operators import UnsupportedGraphError, _slice
 
 
 class SliceTests(unittest.TestCase):

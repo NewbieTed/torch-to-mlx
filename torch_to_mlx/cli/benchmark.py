@@ -9,7 +9,7 @@ from time import perf_counter
 
 import mlx.core as mx
 
-from mlx_decode import load_decoder
+from ..runtime.decoder import load_decoder
 
 
 def native_decoder(snapshot):
@@ -50,7 +50,7 @@ def measure(decoder, prompt, count):
     return generated, first - start, (count - 1) / (perf_counter() - first)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     backend = parser.add_mutually_exclusive_group(required=True)
     backend.add_argument("--saved", type=Path)
@@ -63,7 +63,7 @@ def main():
         "--sync-decode", action="store_true",
         help="Wait for saved-graph logits and cache before selecting each decode token",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.prompt_length < 1 or args.new_tokens < 2 or args.trials < 1:
         parser.error("need a positive prompt length and trial count, and at least two new tokens")
     if args.sync_decode and not args.saved:

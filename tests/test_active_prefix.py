@@ -9,9 +9,10 @@ import unittest
 import mlx.core as mx
 import numpy as np
 
-from forward import ATOL, RTOL, TOKEN_IDS, load_model
-from kv_cache import CachedDecoder
-from mlx_decode import load_decoder
+from torch_to_mlx.conversion.validation import ATOL, RTOL
+from torch_to_mlx.models.qwen2 import TOKEN_IDS, load_model
+from torch_to_mlx.conversion.decoder import CachedDecoder
+from torch_to_mlx.runtime.decoder import load_decoder
 
 
 class ActivePrefixTests(unittest.TestCase):
@@ -21,7 +22,7 @@ class ActivePrefixTests(unittest.TestCase):
             artifact = Path(temp) / "prefix"
             subprocess.run(
                 [
-                    sys.executable, str(Path(__file__).with_name("export_mlx.py")), str(artifact),
+                    sys.executable, "-m", "torch_to_mlx", "export", str(artifact),
                     "--tiny-random", "--active-prefix", "--prompt-length", "8",
                     "--capacity", "24", "--prefix-decode-steps", "3",
                 ],

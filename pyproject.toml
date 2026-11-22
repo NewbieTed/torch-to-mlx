@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torch-to-mlx"
+version = "0.1.0"
+description = "Capture and optimize PyTorch autoregressive inference graphs for MLX on Metal"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["mlx==0.32.4", "numpy==2.4.2"]
+
+[project.optional-dependencies]
+conversion = ["torch==2.10.0", "transformers==5.2.0"]
+benchmark = ["mlx-lm==0.32.2"]
+
+[project.scripts]
+torch-to-mlx = "torch_to_mlx.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["torch_to_mlx*"]
