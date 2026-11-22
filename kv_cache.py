@@ -45,7 +45,7 @@ class CachedForward(torch.nn.Module):
 class CachedDecoder(MlxDecoder):
     """Prefill at the prompt length and reuse a fixed-capacity decode graph."""
 
-    def __init__(self, model, capacity, *, optimize_attention=True, optimize_cache_update=False):
+    def __init__(self, model, capacity, *, optimize_attention=True):
         super().__init__(capacity)
         if model.config.model_type != "qwen2" or any(
             kind != "full_attention" for kind in model.config.layer_types
@@ -53,26 +53,20 @@ class CachedDecoder(MlxDecoder):
             raise ValueError("cached decoding requires Qwen2 with full attention")
         self.model = CachedForward(model)
         self.optimize_attention = optimize_attention
-        self.optimize_cache_update = optimize_cache_update
 
     def export_prefill(self, inputs):
         return self._export(inputs)
 
     def export_decode(self, inputs):
         examples = [torch.zeros(tensor.shape, dtype=torch.float32) for tensor in self.cache]
-        # MlxDecoder.step checks the position before calling the decode graph.
-        # Input 1 is the same position tensor passed into CachedForward.
-        bounds = {1: (0, self.capacity)} if self.optimize_cache_update else None
-        return self._export(inputs, examples, index_input_bounds=bounds)
+        return self._export(inputs, examples)
 
-    def _export(self, inputs, cache=(), *, index_input_bounds=None):
+    def _export(self, inputs, cache=()):
         with torch.no_grad():
             program = torch.export.export(
                 self.model, (*map(torch.from_numpy, inputs), *cache), strict=True,
             )
-        return MlxForward(
-            program, optimize_attention=self.optimize_attention, index_input_bounds=index_input_bounds,
-        )
+        return MlxForward(program, optimize_attention=self.optimize_attention)
 
     def prefill(self, prompt):
         self.prefill_graph = self.export_prefill(prefill_inputs(prompt))

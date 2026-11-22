@@ -197,24 +197,3 @@ The pass replaced all 24 attention sites in each official Qwen graph. Both
 saved builds produced the same 32 tokens. After reloading, the optimized
 graphs also matched all PyTorch tokens, with maximum absolute logit error
 `0.000125885`. Both builds used the same cache update and capacity.
-
-### Single-slot cache writes
-
-Export with `--cache-slice-update` to test a specialized lowering for
-`index_copy`. The lowering recognizes a single index and a source tensor
-that fills one destination slot. It also requires that the caller provide
-bounds for that index. The decoder checks positions before invoking the graph.
-Other writes still use scatter.
-
-Both saved builds used fused attention and a 160-token cache. The specialized
-build replaced 48 writes, one for keys and one for values in each layer.
-
-| Run order, nine timed trials per build | Scatter decode | Slice update decode |
-| --- | ---: | ---: |
-| Scatter first | 88.53 tokens/s | 88.08 tokens/s |
-| Slice update first | 88.26 tokens/s | 87.75 tokens/s |
-
-Both builds generated identical tokens. The reloaded slice update build
-matched PyTorch on all 32 tokens with a maximum absolute logit error of
-`0.000125885`. Scatter remains the default because slice update did not
-improve throughput on this workload.

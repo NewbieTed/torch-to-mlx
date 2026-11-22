@@ -16,8 +16,6 @@ def prefill_inputs(prompt):
 
 
 def decode_inputs(token, position, capacity):
-    if not 0 <= position < capacity:
-        raise ValueError("decode position exceeds the cache capacity")
     mask = np.full((1, 1, 1, capacity), -np.inf, dtype=np.float32)
     mask[..., :position + 1] = 0.0
     return np.array([[token]], dtype=np.int64), np.array([position], dtype=np.int64), mask
@@ -42,6 +40,8 @@ class MlxDecoder:
         return logits[0, 0]
 
     def step(self, token, position):
+        if not 0 <= position < self.capacity:
+            raise ValueError("decode position exceeds the cache capacity")
         inputs = decode_inputs(token, position, self.capacity)
         logits, *self.cache = self.decode_graph(*map(mx.array, inputs), *self.cache)
         mx.eval(logits, *self.cache)

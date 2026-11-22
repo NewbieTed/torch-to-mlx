@@ -21,10 +21,6 @@ def main():
     parser.add_argument("--tiny-random", action="store_true")
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--no-attention-fusion", action="store_true")
-    parser.add_argument(
-        "--cache-slice-update", action="store_true",
-        help="Specialize single-slot KV writes to MLX slice updates",
-    )
     args = parser.parse_args()
     if not 0 < args.prompt_length < args.capacity:
         parser.error("capacity must exceed the positive prompt length")
@@ -45,10 +41,7 @@ def main():
         directory = Path(tmp) / "artifact"
         directory.mkdir()
         start = perf_counter()
-        decoder = CachedDecoder(
-            model, args.capacity, optimize_attention=not args.no_attention_fusion,
-            optimize_cache_update=args.cache_slice_update,
-        )
+        decoder = CachedDecoder(model, args.capacity, optimize_attention=not args.no_attention_fusion)
         prefill = decoder.export_prefill(prefill_inputs(prompt))
         manifest["prefill_fused_attention_sites"] = prefill.fused_attention_count
         mx.export_function(
@@ -62,7 +55,6 @@ def main():
         inputs = decode_inputs(0, args.prompt_length, args.capacity)
         decode = decoder.export_decode(inputs)
         manifest["decode_fused_attention_sites"] = decode.fused_attention_count
-        manifest["decode_cache_slice_updates"] = decode.slice_update_count
         mx.export_function(str(directory / "decode.mlxfn"), decode, *map(mx.array, inputs), *decoder.cache)
         manifest["build_seconds"] = perf_counter() - start
         (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
