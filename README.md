@@ -69,8 +69,11 @@ model architectures remain unvalidated.
 .venv/bin/python generate.py --local-files-only --raw-prompt --compare \
   --prompt 'The capital of Japan is' --max-new-tokens 8
 
-# Run MLX generation without the PyTorch reference comparison.
+# Run cached MLX generation without the PyTorch reference comparison.
 .venv/bin/python generate.py --local-files-only --prompt 'What is 2 + 2?'
+
+# Use the original full-context generation path.
+.venv/bin/python generate.py --local-files-only --no-cache --compare
 
 # Offline smoke check and regression tests (Metal GPU required).
 .venv/bin/python generate.py --tiny-random --compare --max-new-tokens 4
@@ -83,18 +86,24 @@ from the model's generation configuration. Output includes generated token IDs,
 decoded response text, and the stop reason. There is no sampling or repetition
 penalty.
 
-Each call exports one graph with capacity equal to prompt length plus the new
-token budget. `--context-length` can reserve a larger capacity. Inputs are right
-padded with token ID zero; the causal mask prevents future padding from affecting
-the active prefix. The last active position supplies the next-token logits.
-Every step recomputes the full context, without a KV cache. This prioritizes
-correctness and graph reuse; it is not an optimized inference engine.
+By default, a prefill graph processes the prompt once and produces the first
+next-token logits and the keys and values for each layer. If another token is
+needed, a second graph processes one token at a time, writes its keys and values
+at the current position, and returns the updated cache for the next step. Both
+graphs reuse the PyTorch Qwen2 model and run in MLX. Decode attention uses a
+fixed-size cache and masks positions beyond the current token.
+
+The default cache capacity is the prompt length plus the new-token budget.
+`--context-length` can reserve a larger capacity. This increases the memory
+allocated for the cache and the amount of attention work per step.
+`--no-cache` selects the original path, which uses one right-padded graph and
+recomputes the full context at every step.
 
 With `--compare`, every step compares its next-token logits with an ordinary,
 unpadded PyTorch CPU forward pass using the same tolerances as `forward.py`.
 Any token mismatch fails even if the logits pass tolerance. Tests also compare
 tiny-model sequences against Hugging Face's `model.generate`, check extra
-padding, enforce a single export across decoding steps, and cover EOS stopping,
+padding, verify the single-token decode graph is exported once, and cover EOS stopping,
 callbacks, zero-token requests, and invalid inputs.
 
 The official checkpoint's chat response to “What is the capital of France?” was
@@ -104,10 +113,16 @@ The raw-prompt check above also matched all eight tokens, reached the requested
 length limit, and had a maximum error of `0.0001297`. All eight regression tests
 passed, and the original tiny-model forward-pass command still passed.
 
+With KV caching enabled, the official checkpoint produced the same eight
+tokens on both prompts, including EOS for the chat prompt. Maximum absolute
+next-token logits errors versus PyTorch were `8.4877e-5` for chat and
+`0.000136852` for the raw prompt. All nine regression tests passed. These are
+correctness checks, not throughput measurements.
+
 ## Scope
 
-The executor supports fixed input shapes, stateless tensor outputs, and the
+The executor supports fixed input shapes, explicit tensor outputs, and the
 operators needed by this Qwen forward pass. Unsupported operators and input
 types raise errors. This is an inference correctness prototype; it does not yet
-provide KV caching, dynamic shapes, batched generation, quantization, training, or
+provide dynamic shapes, batched generation, quantization, training, or
 performance benchmarks.
