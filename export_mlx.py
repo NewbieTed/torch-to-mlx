@@ -22,11 +22,17 @@ def main():
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--no-attention-fusion", action="store_true")
     parser.add_argument("--no-transformer-fusion", action="store_true")
+    parser.add_argument("--active-prefix", action="store_true", help="Try unmasked attention over populated cache slots")
+    parser.add_argument("--prefix-decode-steps", type=int, default=31, help="Number of prefix lengths to save")
     args = parser.parse_args()
     if not 0 < args.prompt_length < args.capacity:
         parser.error("capacity must exceed the positive prompt length")
     if args.output.exists():
         parser.error("output directory already exists")
+    if args.active_prefix and args.no_attention_fusion:
+        parser.error("--active-prefix requires attention fusion")
+    if args.prefix_decode_steps < 1:
+        parser.error("--prefix-decode-steps must be positive")
     check_metal_gpu()
     model = load_model(tiny_random=args.tiny_random, local_files_only=args.local_files_only)
     if args.capacity > model.config.max_position_embeddings:
@@ -57,11 +63,28 @@ def main():
         runtime.prefill(prompt)
         decoder.cache = runtime.cache
         del runtime, prefill
-        inputs = decode_inputs(0, args.prompt_length, args.capacity)
-        decode = decoder.export_decode(inputs)
+        inputs = decode_inputs(0, args.prompt_length, args.capacity, active_prefix=args.active_prefix)
+        decode = decoder.export_decode(inputs, active_prefix=args.active_prefix)
+        if args.active_prefix and (
+            decode.fused_attention_count != model.config.num_hidden_layers
+            or len(decode.prefix_selects) != 2 * model.config.num_hidden_layers
+        ):
+            raise RuntimeError("active-prefix export requires fused attention and KV slices in every layer")
         manifest["decode_fused_attention_sites"] = decode.fused_attention_count
         manifest["decode_transformer_fusions"] = decode.transformer_fusion_counts
-        mx.export_function(str(directory / "decode.mlxfn"), decode, *map(mx.array, inputs), *decoder.cache)
+        path = str(directory / "decode.mlxfn")
+        if args.active_prefix:
+            first = args.prompt_length
+            end = min(args.capacity, first + args.prefix_decode_steps)
+            manifest["prefix_position_range"] = [first, end]
+            # Fixed traces retain fused Metal kernels. One exporter shares the
+            # captured weights across all prefix lengths.
+            with mx.exporter(path, decode) as exporter:
+                for position in range(first, end):
+                    inputs = decode_inputs(0, position, args.capacity, active_prefix=True)
+                    exporter(*map(mx.array, inputs), *decoder.cache)
+        else:
+            mx.export_function(path, decode, *map(mx.array, inputs), *decoder.cache)
         manifest["build_seconds"] = perf_counter() - start
         (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         directory.rename(args.output)

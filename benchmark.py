@@ -86,6 +86,8 @@ def main():
                 parser.error("prompt length must match the saved prefill graph")
             if len(prompt) + args.new_tokens - 1 > metadata["capacity"]:
                 parser.error("requested decoding exceeds the saved cache capacity")
+            if decoder.prefix_position_range and len(prompt) + args.new_tokens - 1 > decoder.prefix_position_range[1]:
+                parser.error("requested decoding exceeds the saved prefix traces")
             label = "saved-mlx"
         else:
             decoder = native_decoder(args.native_snapshot)
@@ -107,6 +109,7 @@ def main():
     if args.saved:
         result["offline_build_seconds"] = metadata["build_seconds"]
         result["cache_capacity"] = metadata["capacity"]
+        result["prefix_position_range"] = metadata.get("prefix_position_range")
         result["sync_decode"] = args.sync_decode
     print(json.dumps(result, indent=2))
 

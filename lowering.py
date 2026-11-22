@@ -113,6 +113,11 @@ def _index_copy(x, dim, index, source):
     return mx.put_along_axis(x, indices, source, axis=dim)
 
 
+def _prefix_select(x, dim, index):
+    # The caller promises that this designated input is arange(index.size).
+    return _slice(x, dim, 0, index.size)
+
+
 LOWERINGS = {
     fused_attention: fused_attention,
     **{implementation: implementation for _, implementation in TRANSFORMER_RULES},
@@ -128,6 +133,7 @@ LOWERINGS = {
     "aten.embedding.default": _embedding,
     "aten.expand.default": _expand,
     "aten.index_copy.default": _index_copy,
+    "aten.index_select.default": lambda x, dim, index: mx.take(x, index, axis=dim),
     "aten.linear.default": _linear,
     "aten.matmul.default": mx.matmul,
     "aten.mean.dim": _mean,
@@ -155,7 +161,9 @@ def _lowering(node):
 class MlxForward:
     """Bind exported state once and replay the graph with flat MLX tensor inputs."""
 
-    def __init__(self, program, *, optimize_attention=True, optimize_transformer=True):
+    def __init__(
+        self, program, *, optimize_attention=True, optimize_transformer=True, prefix_index_input=None,
+    ):
         signature = program.graph_signature
         if program.range_constraints:
             raise UnsupportedGraphError("only fixed input shapes are supported")
@@ -182,6 +190,7 @@ class MlxForward:
 
         self.bound = {}
         self.inputs = []
+        self.prefix_index_input = prefix_index_input
         placeholders = [node for node in self.nodes if node.op == "placeholder"]
         converted = {}
         for node, spec in zip(placeholders, signature.input_specs, strict=True):
@@ -206,12 +215,23 @@ class MlxForward:
                 converted[id(tensor)] = mx.array(tensor.detach().numpy())
             self.bound[node] = converted[id(tensor)]
 
+        prefix = self.inputs[prefix_index_input][0] if prefix_index_input is not None else None
+        self.prefix_selects = {
+            node for node in self.nodes
+            if prefix is not None and str(node.target) == "aten.index_select.default"
+            and not node.kwargs and len(node.args) == 3 and node.args[2] is prefix
+        }
+
     def __call__(self, *inputs):
         if len(inputs) != len(self.inputs):
             raise ValueError(f"expected {len(self.inputs)} inputs, got {len(inputs)}")
         values = dict(self.bound)
-        for (node, shape, dtype), value in zip(self.inputs, inputs, strict=True):
-            if value.shape != shape or value.dtype != dtype:
+        for slot, ((node, shape, dtype), value) in enumerate(zip(self.inputs, inputs, strict=True)):
+            shape_ok = (
+                value.ndim == 1 and 0 < value.size
+                if slot == self.prefix_index_input else value.shape == shape
+            )
+            if value.dtype != dtype or not shape_ok:
                 raise ValueError(f"{node.name} must have shape {shape} and dtype {dtype}")
             values[node] = value
 
@@ -220,7 +240,8 @@ class MlxForward:
                 args = map_arg(node.args, values.__getitem__)
                 kwargs = map_arg(node.kwargs, values.__getitem__)
                 try:
-                    values[node] = _lowering(node)(*args, **kwargs)
+                    implementation = _prefix_select if node in self.prefix_selects else _lowering(node)
+                    values[node] = implementation(*args, **kwargs)
                 except (UnsupportedGraphError, TypeError, KeyError, ValueError) as error:
                     raise UnsupportedGraphError(f"{node.name} ({node.target}): {error}") from error
             elif node.op == "output":

@@ -15,20 +15,27 @@ def prefill_inputs(prompt):
     return np.array([prompt], dtype=np.int64), np.arange(length, dtype=np.int64), mask
 
 
-def decode_inputs(token, position, capacity):
-    mask = np.full((1, 1, 1, capacity), -np.inf, dtype=np.float32)
-    mask[..., :position + 1] = 0.0
-    return np.array([[token]], dtype=np.int64), np.array([position], dtype=np.int64), mask
+def decode_inputs(token, position, capacity, *, active_prefix=False):
+    if active_prefix:
+        attention_input = np.arange(position + 1, dtype=np.int64)
+    else:
+        attention_input = np.full((1, 1, 1, capacity), -np.inf, dtype=np.float32)
+        attention_input[..., :position + 1] = 0.0
+    return np.array([[token]], dtype=np.int64), np.array([position], dtype=np.int64), attention_input
 
 
 class MlxDecoder:
     """Manage the KV tensors around two MLX functions."""
 
-    def __init__(self, capacity, prefill_graph=None, decode_graph=None, *, sync_decode=False):
+    def __init__(
+        self, capacity, prefill_graph=None, decode_graph=None, *, sync_decode=False,
+        prefix_position_range=None,
+    ):
         self.capacity = capacity
         self.prefill_graph = prefill_graph
         self.decode_graph = decode_graph
         self.sync_decode = sync_decode
+        self.prefix_position_range = prefix_position_range
 
     def prefill(self, prompt):
         inputs = prefill_inputs(prompt)
@@ -43,7 +50,13 @@ class MlxDecoder:
     def step(self, token, position):
         if not 0 <= position < self.capacity:
             raise ValueError("decode position exceeds the cache capacity")
-        inputs = decode_inputs(token, position, self.capacity)
+        if self.prefix_position_range is not None:
+            first, end = self.prefix_position_range
+            if not first <= position < end:
+                raise ValueError(f"saved prefix traces cover positions {first} through {end - 1}")
+        inputs = decode_inputs(
+            token, position, self.capacity, active_prefix=self.prefix_position_range is not None,
+        )
         logits, *self.cache = self.decode_graph(*map(mx.array, inputs), *self.cache)
         if self.sync_decode:
             mx.eval(logits, *self.cache)
@@ -58,5 +71,6 @@ def load_decoder(directory, *, sync_decode=False):
         mx.import_function(str(directory / "prefill.mlxfn")),
         mx.import_function(str(directory / "decode.mlxfn")),
         sync_decode=sync_decode,
+        prefix_position_range=metadata.get("prefix_position_range"),
     )
     return decoder, metadata

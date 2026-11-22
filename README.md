@@ -247,3 +247,35 @@ and decode synchronization. Export and load time were excluded. All three
 backends generated the same 32 tokens on this prompt.
 The reloaded optimized graph also matched PyTorch on all 32 tokens, with
 maximum absolute logit error `0.000127316`.
+
+### Active-prefix attention experiment
+
+Use `--active-prefix` when exporting to pass only the populated KV slots to
+single-token attention. The cache still reserves the requested capacity and
+uses the same scatter writes. The decode graph slices the updated KV tensors
+before attention, so the remaining slots need no mask.
+
+```sh
+.venv/bin/python export_mlx.py .venv/prefix-qwen-2048 --local-files-only \
+  --prompt-length 128 --capacity 2048 --active-prefix --prefix-decode-steps 31
+.venv/bin/python benchmark.py --saved .venv/prefix-qwen-2048 --prompt-length 128
+```
+
+This is opt-in. The exporter saves an exact trace per requested decode
+position, with captured weights shared across those traces. MLX's
+shape-flexible reload could not infer output shapes for the current Metal
+kernels. `--prefix-decode-steps` limits how many decode positions are saved,
+starting just after the prompt and stopping at cache capacity. The benchmark
+rejects requests that exceed those saved positions. A request for 32 generated
+tokens needs 31 decode steps because the prefill produces the first token.
+
+| Reserved slots | Masked decode | Active-prefix decode | Paired change |
+| --- | ---: | ---: | ---: |
+| 160 | 110.1 tokens/s | 108.5 tokens/s | −1.5% |
+| 2,048 | 105.0 tokens/s | 111.5 tokens/s | +6.2% |
+
+Each capacity used a 128-token prompt and generated 32 tokens. Both modes ran
+seven warmed trials per session and switched run order for the second session.
+The prefix traces attended to 129–159 slots in both cases. All runs produced
+the same 32 token IDs, and the saved files were each about 3.7 GiB per build.
+Export and loading time were excluded.
