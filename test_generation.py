@@ -36,9 +36,22 @@ class GenerationTests(unittest.TestCase):
         with patch("torch.export.export", wraps=torch.export.export) as export:
             result = generate_greedy(
                 self.model, prompt, max_new_tokens=3, context_length=12, compare=True,
+                use_cache=False,
             )
             self.assertEqual(export.call_count, 1)
         self.assertEqual(result.token_ids, self.reference(prompt, 3))
+
+    def test_cached_decode_reuses_single_token_graph(self):
+        prompt = [17, 42, 7]
+        with patch("torch.export.export", wraps=torch.export.export) as export:
+            result = generate_greedy(
+                self.model, prompt, max_new_tokens=5, context_length=12, compare=True,
+            )
+        self.assertEqual(result.token_ids, self.reference(prompt, 5))
+        inputs = [call.args[1] for call in export.call_args_list]
+        self.assertEqual([tuple(args[0].shape) for args in inputs], [(1, 3), (1, 1)])
+        self.assertTrue(inputs[1][3:])
+        self.assertTrue(all(tensor.shape[2] == 12 for tensor in inputs[1][3:]))
 
     def test_stops_after_eos_and_emits_callback(self):
         prompt = list(TOKEN_IDS)

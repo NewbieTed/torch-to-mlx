@@ -1,4 +1,4 @@
-"""Greedy text generation through a fixed-capacity exported MLX graph."""
+"""Greedy text generation through exported MLX graphs."""
 
 import argparse
 from dataclasses import dataclass
@@ -14,6 +14,7 @@ from forward import (
     LogitsForward, check_metal_gpu, load_model,
 )
 from lowering import MlxForward
+from kv_cache import CachedDecoder
 
 
 @dataclass
@@ -32,12 +33,12 @@ def generate_greedy(
     eos_token_ids=(),
     compare=False,
     on_token: Callable[[int], None] | None = None,
+    use_cache=True,
 ):
     """Generate one sequence; optionally verify each step against unpadded PyTorch.
 
-    A right-padded input and a causal mask allow one fixed-shape export to serve
-    every decoding step. Only the last active position's logits are selected.
-    The full prefix is recomputed each time; no KV cache is used.
+    Cached generation exports the prompt pass and the one-token decode pass
+    separately. The uncached path replays a right-padded full-context graph.
     """
     prompt = list(prompt_ids)
     if not prompt:
@@ -58,21 +59,29 @@ def generate_greedy(
         return GenerationResult([], "length", 0.0 if compare else None)
     model.eval()
     check_metal_gpu()
-    padded = np.zeros((1, capacity), dtype=np.int64)
-    padded[0, :len(prompt)] = prompt
-    with torch.no_grad():
-        program = torch.export.export(
-            LogitsForward(model, capacity), (torch.from_numpy(padded.copy()),), strict=True
-        )
     generated = []
     max_error = 0.0 if compare else None
     stop_reason = "length"
     with mx.stream(mx.gpu), torch.no_grad():
-        executor = MlxForward(program)
+        if use_cache:
+            decoder = CachedDecoder(model, capacity)
+        else:
+            padded = np.zeros((1, capacity), dtype=np.int64)
+            padded[0, :len(prompt)] = prompt
+            program = torch.export.export(
+                LogitsForward(model, capacity), (torch.from_numpy(padded.copy()),), strict=True
+            )
+            executor = MlxForward(program)
         for step in range(max_new_tokens):
             active_length = len(prompt) + len(generated)
-            (logits,) = executor(mx.array(padded))
-            last_logits = logits[0, active_length - 1, :]
+            if use_cache:
+                last_logits = (
+                    decoder.prefill(prompt) if step == 0
+                    else decoder.step(generated[-1], active_length - 1)
+                )
+            else:
+                (logits,) = executor(mx.array(padded))
+                last_logits = logits[0, active_length - 1, :]
             mx.eval(last_logits)
             actual = np.asarray(last_logits)
             if not np.isfinite(actual).all():
@@ -98,7 +107,8 @@ def generate_greedy(
             if token in eos:
                 stop_reason = "eos"
                 break
-            padded[0, active_length] = token
+            if not use_cache:
+                padded[0, active_length] = token
     return GenerationResult(generated, stop_reason, max_error)
 
 
@@ -109,6 +119,7 @@ def main():
     parser.add_argument("--max-new-tokens", type=int, default=16)
     parser.add_argument("--context-length", type=int, help="Fixed capacity, including prompt and output")
     parser.add_argument("--compare", action="store_true", help="Check every step against PyTorch CPU")
+    parser.add_argument("--no-cache", action="store_true", help="Recompute the full context each step")
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--tiny-random", action="store_true", help="Use fixed token IDs and a tiny model")
     args = parser.parse_args()
@@ -142,6 +153,7 @@ def main():
         result = generate_greedy(
             model, prompt_ids, max_new_tokens=args.max_new_tokens,
             context_length=args.context_length, eos_token_ids=eos, compare=args.compare,
+            use_cache=not args.no_cache,
         )
     except ValueError as error:
         parser.error(str(error))

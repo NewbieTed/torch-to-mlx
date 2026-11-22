@@ -103,6 +103,13 @@ def _softmax(x, dim, dtype=None):
     return mx.softmax(_cast(x, dtype), axis=dim, precise=True)
 
 
+def _index_copy(x, dim, index, source):
+    shape = [1] * x.ndim
+    shape[dim] = index.shape[0]
+    indices = mx.broadcast_to(index.reshape(shape), source.shape)
+    return mx.put_along_axis(x, indices, source, axis=dim)
+
+
 LOWERINGS = {
     "aten._assert_tensor_metadata.default": _assert_metadata,
     "aten.add.Tensor": _add,
@@ -115,6 +122,7 @@ LOWERINGS = {
     "aten.dropout.default": _dropout,
     "aten.embedding.default": _embedding,
     "aten.expand.default": _expand,
+    "aten.index_copy.default": _index_copy,
     "aten.linear.default": _linear,
     "aten.matmul.default": mx.matmul,
     "aten.mean.dim": _mean,
