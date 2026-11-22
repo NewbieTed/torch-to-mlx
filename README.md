@@ -1,6 +1,6 @@
 # torch-to-mlx
 
-A forward-pass prototype that captures a PyTorch model with `torch.export` and
+A generation prototype that captures a PyTorch model with `torch.export` and
 executes its exported graph using MLX on an Apple Silicon GPU. The executor maps
 graph operators to MLX rather than using a handwritten MLX Qwen model.
 
@@ -56,12 +56,58 @@ comparison, Metal GPU probe, and full logits comparison.
 
 All three slice regression tests passed, and `pip check` reported no broken
 requirements. These results establish parity for the fixed inputs above; other
-input lengths and model architectures remain unvalidated.
+model architectures remain unvalidated.
+
+## Greedy text generation
+
+```sh
+# Apply the checkpoint's chat template, generate, and verify each step.
+.venv/bin/python generate.py --compare --max-new-tokens 24 \
+  --prompt 'What is the capital of France?'
+
+# Complete a raw prompt without the chat template, using cached files.
+.venv/bin/python generate.py --local-files-only --raw-prompt --compare \
+  --prompt 'The capital of Japan is' --max-new-tokens 8
+
+# Run MLX generation without the PyTorch reference comparison.
+.venv/bin/python generate.py --local-files-only --prompt 'What is 2 + 2?'
+
+# Offline smoke check and regression tests (Metal GPU required).
+.venv/bin/python generate.py --tiny-random --compare --max-new-tokens 4
+.venv/bin/python -m unittest -v test_generation test_lowering
+```
+
+Generation supports one prompt at a time, selects the highest-logit token, and
+stops at an EOS token or the requested new-token limit. The CLI loads EOS IDs
+from the model's generation configuration. Output includes generated token IDs,
+decoded response text, and the stop reason. There is no sampling or repetition
+penalty.
+
+Each call exports one graph with capacity equal to prompt length plus the new
+token budget. `--context-length` can reserve a larger capacity. Inputs are right
+padded with token ID zero; the causal mask prevents future padding from affecting
+the active prefix. The last active position supplies the next-token logits.
+Every step recomputes the full context, without a KV cache. This prioritizes
+correctness and graph reuse; it is not an optimized inference engine.
+
+With `--compare`, every step compares its next-token logits with an ordinary,
+unpadded PyTorch CPU forward pass using the same tolerances as `forward.py`.
+Any token mismatch fails even if the logits pass tolerance. Tests also compare
+tiny-model sequences against Hugging Face's `model.generate`, check extra
+padding, enforce a single export across decoding steps, and cover EOS stopping,
+callbacks, zero-token requests, and invalid inputs.
+
+The official checkpoint's chat response to “What is the capital of France?” was
+“The capital of France is Paris.” All eight generated tokens, including EOS,
+matched PyTorch; maximum absolute next-token logits error was `8.86917e-5`.
+The raw-prompt check above also matched all eight tokens, reached the requested
+length limit, and had a maximum error of `0.0001297`. All eight regression tests
+passed, and the original tiny-model forward-pass command still passed.
 
 ## Scope
 
 The executor supports fixed input shapes, stateless tensor outputs, and the
 operators needed by this Qwen forward pass. Unsupported operators and input
 types raise errors. This is an inference correctness prototype; it does not yet
-provide text generation, KV caching, dynamic shapes, quantization, training, or
+provide KV caching, dynamic shapes, batched generation, quantization, training, or
 performance benchmarks.
