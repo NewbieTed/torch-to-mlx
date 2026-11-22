@@ -1,0 +1,41 @@
+"""Regression checks for PyTorch slicing conventions on the MLX backend."""
+
+import unittest
+
+import mlx.core as mx
+import numpy as np
+import torch
+
+from lowering import _slice, UnsupportedGraphError
+
+
+class SliceTests(unittest.TestCase):
+    def test_matches_pytorch_bounds(self):
+        source = torch.arange(24).reshape(2, 3, 4)
+        actual_source = mx.array(source.numpy())
+        cases = [
+            (0, 0, 2**63 - 1, 1),
+            (-1, -(2**63), 2**63 - 1, 1),
+            (1, -2, -1, 1),
+            (2, 1, 2**63 - 1, 2),
+            (1, 9, 2**63 - 1, 1),
+            (2, 0, 4, 7),
+        ]
+        for dim, start, end, step in cases:
+            with self.subTest(dim=dim, start=start, end=end, step=step):
+                expected = torch.ops.aten.slice.Tensor(source, dim, start, end, step)
+                actual = _slice(actual_source, dim, start, end, step)
+                np.testing.assert_array_equal(np.asarray(actual), expected.numpy())
+
+    def test_empty_dimension(self):
+        actual = _slice(mx.zeros((0, 3)), 0, 0, 2**63 - 1)
+        self.assertEqual(actual.shape, (0, 3))
+
+    def test_rejects_unsupported_step(self):
+        for step in (0, -1, 2**63 - 1):
+            with self.subTest(step=step), self.assertRaises(UnsupportedGraphError):
+                _slice(mx.arange(4), step=step)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -32,6 +32,12 @@ def _embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse
 
 
 def _slice(x, dim=0, start=None, end=None, step=1):
+    if step <= 0:
+        raise UnsupportedGraphError("slice step must be positive")
+    if step > 2**31 - 1:
+        raise UnsupportedGraphError("slice step must fit in a 32-bit integer")
+    # PyTorch uses INT64_MAX for an open end; MLX requires 32-bit indices.
+    start, end, step = slice(start, end, step).indices(x.shape[dim])
     indices = [slice(None)] * x.ndim
     indices[dim] = slice(start, end, step)
     return x[tuple(indices)]
