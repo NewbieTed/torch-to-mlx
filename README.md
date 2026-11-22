@@ -124,5 +124,52 @@ correctness checks, not throughput measurements.
 The executor supports fixed input shapes, explicit tensor outputs, and the
 operators needed by this Qwen forward pass. Unsupported operators and input
 types raise errors. This is an inference correctness prototype; it does not yet
-provide dynamic shapes, batched generation, quantization, training, or
-performance benchmarks.
+provide dynamic shapes, batched generation, quantization, or training.
+
+## Saved MLX graphs and inference benchmark
+
+Build artifacts for the desired prompt length and cache capacity. The export
+writes a manifest and two MLX functions with embedded weights. The runtime can
+load both functions and decode on Metal using MLX and NumPy alone.
+
+```sh
+.venv/bin/python export_mlx.py .venv/saved-qwen-128 --local-files-only \
+  --prompt-length 128 --capacity 160
+.venv/bin/python benchmark.py --saved .venv/saved-qwen-128 --prompt-length 128
+```
+
+Use a separate environment for native MLX-LM because its Transformers
+requirement differs from the exporter's. Point the native backend at the
+original checkpoint's cached snapshot.
+
+```sh
+python3 -m venv .venv/mlx-lm-bench
+.venv/mlx-lm-bench/bin/python -m pip install mlx-lm==0.32.2 mlx==0.32.4 numpy==2.4.2
+snapshot=~/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775
+.venv/mlx-lm-bench/bin/python benchmark.py --native-snapshot "$snapshot" --prompt-length 128
+```
+
+Both commands accept `--prompt-ids` with a JSON file of token IDs. By default
+they use the same repeated token IDs as a synthetic prompt. The harness loads
+each backend, warms it up once, and measures five trials with a fresh cache each
+time. First-token latency includes prefill and token selection. Decode tokens/s
+counts the remaining tokens. The fixed token budget keeps the work comparable
+even if a token is EOS. Neither inference metric includes export or load time.
+
+The native benchmark uses MLX-LM's Qwen2 model and cache in the same synchronous
+greedy loop as the saved graphs. Both backends project only the final hidden
+state to logits and use unquantized float32 weights from the same checkpoint.
+This measures the model and cache paths without the MLX-LM CLI's asynchronous
+generation pipeline.
+
+| Metal run, 128 prompt tokens and 32 generated tokens | Median first token | Median decode |
+| --- | ---: | ---: |
+| Saved MLX graphs, cache capacity 160 | 26.3 ms | 82.3 tokens/s |
+| Native MLX-LM 0.32.2 | 21.3 ms | 110.0 tokens/s |
+
+All 32 token IDs matched between backends and against PyTorch CPU. The loaded
+graphs' maximum absolute logit error versus PyTorch was `0.000138283`.
+The one-time graph build and
+serialization took 13.3 seconds, and the two files occupied 3.7 GiB together.
+Each file embeds its own copy of the weights. The current artifacts specialize
+prefill to one prompt length and decoding to one cache capacity.
