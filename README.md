@@ -33,6 +33,9 @@ Transformers versions. Pass the cached checkpoint directory to
 
 ## Project layout
 
+The Python package lives under `src/torch_to_mlx/`. Tests live at the root in
+`tests/`.
+
 | Package | Responsibility |
 | --- | --- |
 | `torch_to_mlx.graph` | Capture PyTorch graphs, apply architecture-independent rewrites, and lower operators to MLX |
@@ -44,8 +47,8 @@ Transformers versions. Pass the cached checkpoint directory to
 
 The goal is to support more autoregressive architectures through the same
 graph pipeline. To add one, implement the
-[decoder adapter](torch_to_mlx/models/base.py) and register it in
-[adapter selection](torch_to_mlx/models/__init__.py). Extend the operator
+[decoder adapter](src/torch_to_mlx/models/base.py) and register it in
+[adapter selection](src/torch_to_mlx/models/__init__.py). Extend the operator
 mappings only where the captured graph needs them. Model-specific behavior
 belongs in the adapter. Graph optimizations match operators and shapes so they
 can be reused across models. Support for other architectures is still
