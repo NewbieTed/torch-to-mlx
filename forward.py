@@ -54,10 +54,8 @@ def load_model(*, tiny_random, local_files_only):
     ).eval()
 
 
-def gpu_logits(program, token_ids):
+def check_metal_gpu():
     import mlx.core as mx
-
-    from lowering import MlxForward
 
     if not mx.metal.is_available():
         raise RuntimeError("MLX cannot access a Metal GPU in this process")
@@ -67,7 +65,16 @@ def gpu_logits(program, token_ids):
         mx.eval(probe)
         if not np.array_equal(np.asarray(probe), np.full((2, 2), 2, dtype=np.float32)):
             raise RuntimeError("MLX GPU probe returned an unexpected result")
-        print("MLX Metal GPU probe passed", flush=True)
+    print("MLX Metal GPU probe passed", flush=True)
+
+
+def gpu_logits(program, token_ids):
+    import mlx.core as mx
+
+    from lowering import MlxForward
+
+    check_metal_gpu()
+    with mx.stream(mx.gpu):
         (logits,) = MlxForward(program)(mx.array(token_ids.numpy()))
         mx.eval(logits)
         return np.asarray(logits)
