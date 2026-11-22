@@ -1,10 +1,10 @@
 """Export Qwen2 prompt prefill and single-token decoding with explicit KV tensors."""
 
 import mlx.core as mx
-import numpy as np
 import torch
 
 from lowering import MlxForward
+from mlx_decode import MlxDecoder, decode_inputs, prefill_inputs
 
 
 class ExportCache:
@@ -42,46 +42,38 @@ class CachedForward(torch.nn.Module):
         return logits, *cache.updated
 
 
-class CachedDecoder:
+class CachedDecoder(MlxDecoder):
     """Prefill at the prompt length and reuse a fixed-capacity decode graph."""
 
     def __init__(self, model, capacity):
+        super().__init__(capacity)
         if model.config.model_type != "qwen2" or any(
             kind != "full_attention" for kind in model.config.layer_types
         ):
             raise ValueError("cached decoding requires Qwen2 with full attention")
         self.model = CachedForward(model)
-        self.capacity = capacity
-        self.decode = None
+
+    def export_prefill(self, inputs):
+        return self._export(inputs)
+
+    def export_decode(self, inputs):
+        examples = [torch.zeros(tensor.shape, dtype=torch.float32) for tensor in self.cache]
+        return self._export(inputs, examples)
+
+    def _export(self, inputs, cache=()):
+        with torch.no_grad():
+            program = torch.export.export(
+                self.model, (*map(torch.from_numpy, inputs), *cache), strict=True,
+            )
+        return MlxForward(program)
 
     def prefill(self, prompt):
-        length = len(prompt)
-        tokens = torch.tensor([prompt], dtype=torch.long)
-        positions = torch.arange(length)
-        mask = torch.full((1, 1, length, length), -torch.inf, dtype=torch.float32).triu(1)
-        inputs = (tokens, positions, mask)
-        program = torch.export.export(self.model, inputs, strict=True)
-        logits, *cache = MlxForward(program)(*(mx.array(t.numpy()) for t in inputs))
-        # Match the decode graph's fixed shapes. The decode mask hides unused slots.
-        self.cache = [
-            mx.pad(tensor, [(0, 0), (0, 0), (0, self.capacity - length), (0, 0)])
-            for tensor in cache
-        ]
-        mx.eval(logits, *self.cache)
-        return logits[0, 0]
+        self.prefill_graph = self.export_prefill(prefill_inputs(prompt))
+        logits = super().prefill(prompt)
+        self.prefill_graph = None
+        return logits
 
     def step(self, token, position):
-        tokens = np.array([[token]], dtype=np.int64)
-        positions = np.array([position], dtype=np.int64)
-        mask = np.full((1, 1, 1, self.capacity), -np.inf, dtype=np.float32)
-        mask[..., :position + 1] = 0.0
-        inputs = (tokens, positions, mask)
-        if self.decode is None:
-            examples = [torch.zeros(tensor.shape, dtype=torch.float32) for tensor in self.cache]
-            program = torch.export.export(
-                self.model, (*map(torch.from_numpy, inputs), *examples), strict=True
-            )
-            self.decode = MlxForward(program)
-        logits, *self.cache = self.decode(*map(mx.array, inputs), *self.cache)
-        mx.eval(logits, *self.cache)
-        return logits[0, 0]
+        if self.decode_graph is None:
+            self.decode_graph = self.export_decode(decode_inputs(token, position, self.capacity))
+        return super().step(token, position)
