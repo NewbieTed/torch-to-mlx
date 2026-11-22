@@ -45,13 +45,14 @@ class CachedForward(torch.nn.Module):
 class CachedDecoder(MlxDecoder):
     """Prefill at the prompt length and reuse a fixed-capacity decode graph."""
 
-    def __init__(self, model, capacity):
+    def __init__(self, model, capacity, *, optimize_attention=True):
         super().__init__(capacity)
         if model.config.model_type != "qwen2" or any(
             kind != "full_attention" for kind in model.config.layer_types
         ):
             raise ValueError("cached decoding requires Qwen2 with full attention")
         self.model = CachedForward(model)
+        self.optimize_attention = optimize_attention
 
     def export_prefill(self, inputs):
         return self._export(inputs)
@@ -65,7 +66,7 @@ class CachedDecoder(MlxDecoder):
             program = torch.export.export(
                 self.model, (*map(torch.from_numpy, inputs), *cache), strict=True,
             )
-        return MlxForward(program)
+        return MlxForward(program, optimize_attention=self.optimize_attention)
 
     def prefill(self, prompt):
         self.prefill_graph = self.export_prefill(prefill_inputs(prompt))

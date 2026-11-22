@@ -8,6 +8,8 @@ import torch
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.fx import map_arg
 
+from attention_fusion import fuse_attention, fused_attention
+
 
 DTYPES = {
     torch.float32: mx.float32,
@@ -111,6 +113,7 @@ def _index_copy(x, dim, index, source):
 
 
 LOWERINGS = {
+    fused_attention: fused_attention,
     "aten._assert_tensor_metadata.default": _assert_metadata,
     "aten.add.Tensor": _add,
     "aten.alias.default": lambda x: x,
@@ -143,20 +146,28 @@ LOWERINGS = {
 }
 
 
+def _lowering(node):
+    return LOWERINGS.get(node.target) or LOWERINGS.get(str(node.target))
+
+
 class MlxForward:
     """Bind exported state once and replay the graph with flat MLX tensor inputs."""
 
-    def __init__(self, program):
+    def __init__(self, program, *, optimize_attention=True):
         signature = program.graph_signature
         if program.range_constraints:
             raise UnsupportedGraphError("only fixed input shapes are supported")
         if any(spec.kind != OutputKind.USER_OUTPUT for spec in signature.output_specs):
             raise UnsupportedGraphError("only stateless user outputs are supported")
 
-        self.nodes = tuple(program.graph.nodes)
+        graph = program.graph
+        self.fused_attention_count = 0
+        if optimize_attention:
+            graph, self.fused_attention_count = fuse_attention(graph)
+        self.nodes = tuple(graph.nodes)
         unsupported = defaultdict(list)
         for node in self.nodes:
-            if node.op == "call_function" and str(node.target) not in LOWERINGS:
+            if node.op == "call_function" and _lowering(node) is None:
                 unsupported[str(node.target)].append(node.name)
             elif node.op not in {"placeholder", "call_function", "output"}:
                 unsupported[node.op].append(node.name)
@@ -204,7 +215,7 @@ class MlxForward:
                 args = map_arg(node.args, values.__getitem__)
                 kwargs = map_arg(node.kwargs, values.__getitem__)
                 try:
-                    values[node] = LOWERINGS[str(node.target)](*args, **kwargs)
+                    values[node] = _lowering(node)(*args, **kwargs)
                 except (UnsupportedGraphError, TypeError, KeyError, ValueError) as error:
                     raise UnsupportedGraphError(f"{node.name} ({node.target}): {error}") from error
             elif node.op == "output":
