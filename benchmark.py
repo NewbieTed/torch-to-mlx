@@ -59,9 +59,15 @@ def main():
     parser.add_argument("--prompt-ids", type=Path, help="Optional JSON array of prompt token IDs")
     parser.add_argument("--new-tokens", type=int, default=32)
     parser.add_argument("--trials", type=int, default=5)
+    parser.add_argument(
+        "--sync-decode", action="store_true",
+        help="Wait for saved-graph logits and cache before selecting each decode token",
+    )
     args = parser.parse_args()
     if args.prompt_length < 1 or args.new_tokens < 2 or args.trials < 1:
         parser.error("need a positive prompt length and trial count, and at least two new tokens")
+    if args.sync_decode and not args.saved:
+        parser.error("--sync-decode requires --saved")
     if args.prompt_ids:
         prompt = json.loads(args.prompt_ids.read_text())
         if not isinstance(prompt, list) or len(prompt) != args.prompt_length or any(
@@ -75,7 +81,7 @@ def main():
         raise RuntimeError("benchmark requires a Metal GPU")
     with mx.stream(mx.gpu):
         if args.saved:
-            decoder, metadata = load_decoder(args.saved)
+            decoder, metadata = load_decoder(args.saved, sync_decode=args.sync_decode)
             if len(prompt) != metadata["prompt_length"]:
                 parser.error("prompt length must match the saved prefill graph")
             if len(prompt) + args.new_tokens - 1 > metadata["capacity"]:
@@ -101,6 +107,7 @@ def main():
     if args.saved:
         result["offline_build_seconds"] = metadata["build_seconds"]
         result["cache_capacity"] = metadata["capacity"]
+        result["sync_decode"] = args.sync_decode
     print(json.dumps(result, indent=2))
 
 

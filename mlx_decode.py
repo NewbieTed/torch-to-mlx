@@ -24,10 +24,11 @@ def decode_inputs(token, position, capacity):
 class MlxDecoder:
     """Manage the KV tensors around two MLX functions."""
 
-    def __init__(self, capacity, prefill_graph=None, decode_graph=None):
+    def __init__(self, capacity, prefill_graph=None, decode_graph=None, *, sync_decode=False):
         self.capacity = capacity
         self.prefill_graph = prefill_graph
         self.decode_graph = decode_graph
+        self.sync_decode = sync_decode
 
     def prefill(self, prompt):
         inputs = prefill_inputs(prompt)
@@ -44,16 +45,18 @@ class MlxDecoder:
             raise ValueError("decode position exceeds the cache capacity")
         inputs = decode_inputs(token, position, self.capacity)
         logits, *self.cache = self.decode_graph(*map(mx.array, inputs), *self.cache)
-        mx.eval(logits, *self.cache)
+        if self.sync_decode:
+            mx.eval(logits, *self.cache)
         return logits[0, 0]
 
 
-def load_decoder(directory):
+def load_decoder(directory, *, sync_decode=False):
     directory = Path(directory)
     metadata = json.loads((directory / "manifest.json").read_text())
     decoder = MlxDecoder(
         metadata["capacity"],
         mx.import_function(str(directory / "prefill.mlxfn")),
         mx.import_function(str(directory / "decode.mlxfn")),
+        sync_decode=sync_decode,
     )
     return decoder, metadata

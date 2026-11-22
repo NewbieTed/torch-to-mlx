@@ -197,3 +197,20 @@ The pass replaced all 24 attention sites in each official Qwen graph. Both
 saved builds produced the same 32 tokens. After reloading, the optimized
 graphs also matched all PyTorch tokens, with maximum absolute logit error
 `0.000125885`. Both builds used the same cache update and capacity.
+
+### Decode synchronization
+
+Decode leaves the logits and updated cache in MLX's pending computation.
+Greedy token selection waits when Python reads the token ID. That read
+evaluates the model and the cache updates that attention depends on. Prefill
+still evaluates the initial cache explicitly.
+
+Use `benchmark.py --saved … --prompt-length 128 --sync-decode` to reproduce the
+extra wait before token selection. Both modes run the same saved graph with
+fused attention and the original scatter cache writes.
+
+With 128 prompt tokens, 32 generated tokens, and 12 pairs of runs alternating
+run order, median decode throughput was 80.1 tokens/s with the extra wait and
+83.2 tokens/s without it. The median speedup across pairs was 2.0%.
+Both modes matched PyTorch on all 32 token IDs and produced identical final
+key and value tensors across all 24 layers.
