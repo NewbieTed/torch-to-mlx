@@ -9,6 +9,7 @@ from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.fx import map_arg
 
 from attention_fusion import fuse_attention, fused_attention
+from transformer_fusion import TRANSFORMER_RULES, fuse_transformer_ops
 
 
 DTYPES = {
@@ -114,6 +115,7 @@ def _index_copy(x, dim, index, source):
 
 LOWERINGS = {
     fused_attention: fused_attention,
+    **{implementation: implementation for _, implementation in TRANSFORMER_RULES},
     "aten._assert_tensor_metadata.default": _assert_metadata,
     "aten.add.Tensor": _add,
     "aten.alias.default": lambda x: x,
@@ -153,7 +155,7 @@ def _lowering(node):
 class MlxForward:
     """Bind exported state once and replay the graph with flat MLX tensor inputs."""
 
-    def __init__(self, program, *, optimize_attention=True):
+    def __init__(self, program, *, optimize_attention=True, optimize_transformer=True):
         signature = program.graph_signature
         if program.range_constraints:
             raise UnsupportedGraphError("only fixed input shapes are supported")
@@ -164,6 +166,9 @@ class MlxForward:
         self.fused_attention_count = 0
         if optimize_attention:
             graph, self.fused_attention_count = fuse_attention(graph)
+        self.transformer_fusion_counts = {}
+        if optimize_transformer:
+            graph, self.transformer_fusion_counts = fuse_transformer_ops(graph)
         self.nodes = tuple(graph.nodes)
         unsupported = defaultdict(list)
         for node in self.nodes:

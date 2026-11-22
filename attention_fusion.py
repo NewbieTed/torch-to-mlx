@@ -120,17 +120,26 @@ def _match(node):
 
 def fuse_attention(graph):
     """Return a rewritten graph and the number of substituted attention sites."""
+    graph, counts = rewrite_graph(graph, ((_match, fused_attention),))
+    return graph, counts[fused_attention.__name__]
+
+
+def rewrite_graph(graph, rules):
+    """Replace recognized expressions and keep intermediate nodes with other users."""
     graph = deepcopy(graph)
-    count = 0
+    counts = {replacement.__name__: 0 for _, replacement in rules}
     for node in tuple(graph.nodes):
         if not node.users:
             continue
-        match = _match(node)
-        if match is None:
+        for matcher, implementation in rules:
+            match = matcher(node)
+            if match is not None:
+                break
+        else:
             continue
         inputs, matched = match
         with graph.inserting_before(node):
-            replacement = graph.call_function(fused_attention, inputs)
+            replacement = graph.call_function(implementation, inputs)
             replacement.meta = node.meta.copy()
         node.replace_all_uses_with(replacement)
         graph.erase_node(node)
@@ -148,6 +157,6 @@ def fuse_attention(graph):
                     graph.erase_node(user)
             if not original.users:
                 graph.erase_node(original)
-        count += 1
+        counts[implementation.__name__] += 1
     graph.lint()
-    return graph, count
+    return graph, counts
