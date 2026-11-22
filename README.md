@@ -173,3 +173,27 @@ The one-time graph build and
 serialization took 13.3 seconds, and the two files occupied 3.7 GiB together.
 Each file embeds its own copy of the weights. The current artifacts specialize
 prefill to one prompt length and decoding to one cache capacity.
+
+### Automatic attention fusion
+
+The graph runner recognizes scaled query–key matmul, optional additive masking,
+softmax over the key axis, and the final value matmul. It also recognizes the
+reshape and broadcast sequence that repeats grouped key/value heads. For
+supported float32 shapes, it substitutes `mx.fast.scaled_dot_product_attention`
+and passes the original key/value heads. Detection uses operators and tensor
+metadata, independent of model name, layer name, and head count. Operations
+that do not match stay on the original lowering path.
+
+New builds enable this pass by default. Export with `--no-attention-fusion`
+to rebuild the original baseline. The artifact manifest reports the detection
+counts for the prefill and decode graphs.
+
+| Same Metal workload, nine trials per build | Median first token | Median decode |
+| --- | ---: | ---: |
+| Original attention | 26.2 ms | 83.9 tokens/s |
+| Automatic attention fusion | 25.3 ms | 89.8 tokens/s |
+
+The pass replaced all 24 attention sites in each official Qwen graph. Both
+saved builds produced the same 32 tokens. After reloading, the optimized
+graphs also matched all PyTorch tokens, with maximum absolute logit error
+`0.000125885`. Both builds used the same cache update and capacity.
