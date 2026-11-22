@@ -214,3 +214,36 @@ run order, median decode throughput was 80.1 tokens/s with the extra wait and
 83.2 tokens/s without it. The median speedup across pairs was 2.0%.
 Both modes matched PyTorch on all 32 token IDs and produced identical final
 key and value tensors across all 24 layers.
+
+### Automatic RMSNorm, rotary, and SwiGLU fusion
+
+The graph matcher recognizes RMSNorm from its last-axis reduction and learned
+scale, rotary application from its half rotation and sine/cosine inputs, and
+SwiGLU from a SiLU gate multiplied by another tensor. Detection uses graph
+operators and tensor shapes. Unmatched expressions keep their original
+lowerings.
+
+RMSNorm uses the built-in MLX fast primitive. Rotary application and SwiGLU
+use reusable Metal kernels that survive saving and reloading. The rotary
+kernel consumes the sine and cosine values produced by the original graph,
+so the position and frequency calculations stay intact. For SwiGLU, exporting
+an MLX-compiled Python function expands it back to separate operations, so the
+saved graph uses the fused Metal kernel instead.
+
+New exports enable these patterns by default. Use `--no-transformer-fusion`
+to compare against the original operations while keeping attention fusion.
+The official Qwen prefill and decode graphs each matched 49 RMSNorm, 48
+rotary, and 24 SwiGLU expressions.
+
+| 128 prompt tokens, 32 generated tokens | Median first token | Median decode |
+| --- | ---: | ---: |
+| Original normalization, rotary, and activation | 25.66–25.67 ms | 91.6–91.7 tokens/s |
+| All three fusions enabled | 21.99–22.95 ms | 109.9–111.2 tokens/s |
+| Native MLX-LM 0.32.2, separate run | 22.94 ms | 101.4 tokens/s |
+
+The first two rows show two sessions per build in reversed run order, with
+seven trials per session. They used the same checkpoint, scatter cache updates,
+and decode synchronization. Export and load time were excluded. All three
+backends generated the same 32 tokens on this prompt.
+The reloaded optimized graph also matched PyTorch on all 32 tokens, with
+maximum absolute logit error `0.000127316`.
