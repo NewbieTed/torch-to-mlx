@@ -151,6 +151,15 @@ def _arange_start(start, end, *, dtype=None, layout=None, device=None, pin_memor
     return mx.arange(start, end, dtype=DTYPES[dtype])  # Use the source dtype, including its inferred default.
 
 
+def _full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=None):
+    _source_options(layout, device, pin_memory)
+    if dtype is None:
+        dtype = {bool: torch.bool, int: torch.int64, float: torch.float32}.get(type(fill_value))
+    mlx_dtype = DTYPES[dtype]
+    fill = mx.array(fill_value, dtype=mlx_dtype)  # Keep large integer fills at the requested width.
+    return mx.full(tuple(size), fill, dtype=mlx_dtype)
+
+
 def _cast(x, dtype=None, non_blocking=False, copy=False, memory_format=None, *,
           layout=None, device=None, pin_memory=None):
     _source_options(layout, device, pin_memory)
@@ -267,6 +276,7 @@ LOWERINGS = {
     "aten.dropout.default": _dropout,  # Drop the operation only in evaluation mode.
     "aten.embedding.default": _embedding,  # Gather the requested weight rows.
     "aten.expand.default": _expand,  # Broadcast with PyTorch's retained extents.
+    "aten.full.default": _full,  # Preserve the source fill value, shape, and dtype.
     "aten.gelu.default": _gelu,  # Preserve exact versus tanh GELU.
     "aten.index_copy.default": _index_copy,  # Scatter updates into the fixed-capacity cache.
     "aten.index_select.default": lambda x, dim, index: mx.take(x, index, axis=dim),  # General indexed gather.

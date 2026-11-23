@@ -15,7 +15,24 @@ class DenseOperatorTests(unittest.TestCase):
             program = torch.export.export(model, inputs, strict=True)
             executor = MlxForward(program)
             (actual,) = executor(*(mx.array(value.numpy()) for value in inputs))
-            np.testing.assert_allclose(np.asarray(actual), model(*inputs).numpy(), atol=1e-6, rtol=1e-5)
+            actual = np.asarray(actual)
+            expected = model(*inputs).numpy()
+            self.assertEqual(actual.dtype, expected.dtype)
+            np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-5)
+
+    def test_full_preserves_inferred_and_explicit_dtypes(self):
+        class Fill(torch.nn.Module):
+            def __init__(self, fill, dtype):
+                super().__init__()
+                self.fill = fill
+                self.dtype = dtype
+
+            def forward(self):
+                return torch.full((2, 3), self.fill, dtype=self.dtype)
+
+        for fill, dtype in ((True, None), (2**45 + 1, None), (-float("inf"), None), (1, torch.float32)):
+            with self.subTest(fill=fill, dtype=dtype):
+                self.assert_graph_matches(Fill(fill, dtype), ())
 
     def test_layer_norm_supports_last_axis_and_multiple_axes(self):
         class Normalize(torch.nn.Module):
