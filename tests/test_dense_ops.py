@@ -55,6 +55,16 @@ class DenseOperatorTests(unittest.TestCase):
         x = torch.tensor([-100.0, -3.0, 0.0, 3.0, 100.0])
         self.assert_graph_matches(SoftCap(), (x,))
 
+    def test_type_as_uses_the_reference_dtype(self):
+        class CastLike(torch.nn.Module):
+            def forward(self, x, other):
+                return x.type_as(other)
+
+        integers = torch.tensor([-3, 0, 7], dtype=torch.int64)
+        fractions = torch.tensor([-3.5, 0.0, 7.5])
+        self.assert_graph_matches(CastLike(), (integers, fractions))
+        self.assert_graph_matches(CastLike(), (fractions, integers))
+
     def test_layer_norm_supports_last_axis_and_multiple_axes(self):
         class Normalize(torch.nn.Module):
             def __init__(self, norm):

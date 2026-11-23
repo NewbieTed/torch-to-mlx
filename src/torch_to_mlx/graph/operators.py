@@ -304,6 +304,7 @@ LOWERINGS = {
     "aten.to.dtype": _cast,  # Map the source dtype to its MLX equivalent.
     "aten.to.dtype_layout": _cast,  # Validate layout and device before applying the dtype cast.
     "aten.transpose.int": mx.swapaxes,  # Swap exactly the two requested axes.
+    "aten.type_as.default": lambda x, other: x.astype(other.dtype),  # Cast to the reference tensor's dtype.
     "aten.unsqueeze.default": mx.expand_dims,  # Insert a unit dimension at the same axis.
     "aten.view.default": mx.reshape,  # Preserve the logical shape without PyTorch storage semantics.
 }
