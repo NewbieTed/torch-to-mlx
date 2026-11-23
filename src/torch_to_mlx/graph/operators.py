@@ -1,6 +1,6 @@
 """Operator mappings for PyTorch graphs lowered to MLX."""
 
-from operator import add, mul, neg, pow
+from operator import add, getitem, mul, neg, pow
 
 import mlx.core as mx
 import torch
@@ -55,6 +55,47 @@ def _expand(x, size, *, implicit=False):
         raise UnsupportedGraphError(f"invalid expand from {x.shape} to {size}")
     shape = [x.shape[axis - leading] if dim == -1 else dim for axis, dim in enumerate(size)]
     return mx.broadcast_to(x, tuple(shape))  # Resolve PyTorch's -1 extents before broadcasting.
+
+
+def _split_at(x, boundaries, dim):
+    return tuple(mx.split(x, boundaries, axis=dim)) if boundaries else (x,)
+
+
+def _split(x, split_size, dim=0):
+    length = x.shape[dim]
+    if split_size < 0 or (split_size == 0 and length != 0):
+        raise UnsupportedGraphError("invalid split size")
+    boundaries = list(range(split_size, length, split_size)) if split_size else []
+    return _split_at(x, boundaries, dim)  # A short final piece is valid in PyTorch.
+
+
+def _split_sizes(x, split_sizes, dim=0):
+    if any(size < 0 for size in split_sizes) or sum(split_sizes) != x.shape[dim]:
+        raise UnsupportedGraphError("split sizes must be nonnegative and sum to the axis length")
+    if not split_sizes:
+        return ()
+    boundaries = []
+    offset = 0
+    for size in split_sizes[:-1]:
+        offset += size
+        boundaries.append(offset)
+    return _split_at(x, boundaries, dim)  # Repeated boundaries preserve zero-length pieces.
+
+
+def _chunk(x, chunks, dim=0):
+    if chunks <= 0:
+        raise UnsupportedGraphError("chunk count must be positive")
+    length = x.shape[dim]
+    if length == 0:
+        return (x,) * chunks
+    size = (length + chunks - 1) // chunks
+    return _split(x, size, dim)  # PyTorch may return fewer than the requested number of chunks.
+
+
+def _tuple_getitem(values, index):
+    if not isinstance(values, (tuple, list)) or type(index) is not int:
+        raise UnsupportedGraphError("getitem requires a tuple or list and a static integer index")
+    return values[index]  # Select a prior graph output without launching a GPU kernel.
 
 
 def _source_options(layout, device, pin_memory):
@@ -177,12 +218,14 @@ def _prefix_select(x, dim, index):
 LOWERINGS = {
     fused_attention: fused_attention,  # Run the recognized attention block as one MLX primitive.
     **{implementation: implementation for _, implementation in TRANSFORMER_RULES},  # Run fused transformer blocks.
+    getitem: _tuple_getitem,  # FX uses Python getitem to unpack multi-output operators.
     "aten._assert_tensor_metadata.default": _assert_metadata,  # Check captured tensor assumptions.
     "aten.add.Tensor": _add,  # Apply PyTorch's optional alpha to the second operand.
     "aten.alias.default": lambda x: x,  # Reuse the same value in the stateless graph.
     "aten.arange.default": _arange,  # Supply the implicit start of zero.
     "aten.arange.start": _arange_start,  # Preserve PyTorch's range dtype inference.
     "aten.cat.default": lambda tensors, dim=0: mx.concatenate(tensors, axis=dim),  # Map dim to axis.
+    "aten.chunk.default": _chunk,  # Derive PyTorch's chunk width before splitting.
     "aten.contiguous.default": lambda x, *, memory_format=None: x,  # Keep the logical values for MLX.
     "aten.cos.default": mx.cos,  # Compute the cosine component of rotary angles.
     "aten.dropout.default": _dropout,  # Drop the operation only in evaluation mode.
@@ -203,6 +246,10 @@ LOWERINGS = {
     "aten.sin.default": mx.sin,  # Compute the sine component of rotary angles.
     "aten.slice.Tensor": _slice,  # Clamp PyTorch's open-ended bounds to the tensor size.
     "aten.softmax.int": _softmax,  # Keep the requested axis and dtype.
+    "aten.split.Tensor": _split,  # Split by a fixed width with a possible remainder.
+    "aten.split.default": _split_sizes,  # Split by the requested output lengths.
+    "aten.split.sizes": _split_sizes,  # Preserve the list-of-sizes overload.
+    "aten.split_with_sizes.default": _split_sizes,  # Handle torch.export's explicit-size form.
     "aten.to.dtype": _cast,  # Map the source dtype to its MLX equivalent.
     "aten.to.dtype_layout": _cast,  # Validate layout and device before applying the dtype cast.
     "aten.transpose.int": mx.swapaxes,  # Swap exactly the two requested axes.
