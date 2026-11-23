@@ -285,6 +285,13 @@ def _index_copy(x, dim, index, source):
     return mx.put_along_axis(x, indices, source, axis=dim)  # Return updated cache data as a graph value.
 
 
+def _index(x, indices):
+    if any(index is not None and index.dtype not in (mx.int32, mx.int64) for index in indices):
+        raise UnsupportedGraphError("advanced indexing requires integer tensors; boolean masks have data-dependent shapes")
+    # ATen uses None to keep an axis. MLX's None would add an axis, so use a full slice.
+    return x[tuple(slice(None) if index is None else index for index in indices)]
+
+
 def _prefix_select(x, dim, index):
     # The caller promises that this designated input is arange(index.size).
     return _slice(x, dim, 0, index.size)  # Read the contiguous prefix without a gather.
@@ -319,6 +326,7 @@ LOWERINGS = {
     "aten.full.default": _full,  # Preserve the source fill value, shape, and dtype.
     "aten.gelu.default": _gelu,  # Preserve exact versus tanh GELU.
     "aten.gt.Tensor": mx.greater,  # Compare window bounds after broadcasting.
+    "aten.index.Tensor": _index,  # Gather broadcasted integer coordinates while keeping unindexed axes.
     "aten.index_copy.default": _index_copy,  # Scatter updates into the fixed-capacity cache.
     "aten.index_select.default": lambda x, dim, index: mx.take(x, index, axis=dim),  # General indexed gather.
     "aten.layer_norm.default": _layer_norm,  # Use fast MLX normalization for the requested trailing axes.

@@ -61,3 +61,19 @@ class MaskOperatorTests(unittest.TestCase):
                 return x.new_ones((2, 3)), x.new_ones((), dtype=torch.bool), mask
 
         self.assert_graph_matches(Allocate(), torch.tensor([0, 3, -2], dtype=torch.int64))
+
+    def test_advanced_indices_broadcast_and_keep_axis_order(self):
+        class Gather(torch.nn.Module):
+            def forward(self, x, rows, columns, scalar):
+                index = torch.ops.aten.index.Tensor
+                return (
+                    index(x, [None, rows, columns]),
+                    index(x, [rows, None, columns]),
+                    index(x, [scalar, None, columns]),
+                    index(x, [None, rows]),
+                )
+
+        x = torch.arange(4 * 5 * 6 * 7).reshape(4, 5, 6, 7)
+        rows = torch.tensor([[-1], [1]], dtype=torch.int64)
+        columns = torch.tensor([[0, 2, -2]], dtype=torch.int32)
+        self.assert_graph_matches(Gather(), x, rows, columns, torch.tensor(-1))
