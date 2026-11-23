@@ -283,6 +283,7 @@ LOWERINGS = {
     "aten.index_copy.default": _index_copy,  # Scatter updates into the fixed-capacity cache.
     "aten.index_select.default": lambda x, dim, index: mx.take(x, index, axis=dim),  # General indexed gather.
     "aten.layer_norm.default": _layer_norm,  # Use fast MLX normalization for the requested trailing axes.
+    "aten.lift_fresh_copy.default": lambda x: x,  # Reuse the lifted value because storage identity is unobservable.
     "aten.linear.default": _linear,  # Fuse matmul and bias when bias is present.
     "aten.matmul.default": mx.matmul,  # Preserve batched matrix multiplication.
     "aten.mean.dim": _mean,  # Preserve reduction axes, dimensions, and dtype.

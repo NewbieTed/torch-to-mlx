@@ -65,6 +65,13 @@ class DenseOperatorTests(unittest.TestCase):
         self.assert_graph_matches(CastLike(), (integers, fractions))
         self.assert_graph_matches(CastLike(), (fractions, integers))
 
+    def test_lift_fresh_copy_preserves_values(self):
+        class Lift(torch.nn.Module):
+            def forward(self, x):
+                return torch.ops.aten.lift_fresh_copy.default(x) + x
+
+        self.assert_graph_matches(Lift(), (torch.arange(5, dtype=torch.float32),))
+
     def test_layer_norm_supports_last_axis_and_multiple_axes(self):
         class Normalize(torch.nn.Module):
             def __init__(self, norm):
