@@ -77,3 +77,18 @@ class MaskOperatorTests(unittest.TestCase):
         rows = torch.tensor([[-1], [1]], dtype=torch.int64)
         columns = torch.tensor([[0, 2, -2]], dtype=torch.int32)
         self.assert_graph_matches(Gather(), x, rows, columns, torch.tensor(-1))
+
+    def test_where_broadcasts_and_preserves_the_promoted_dtype(self):
+        class Select(torch.nn.Module):
+            def forward(self, condition, values, flags):
+                return (
+                    torch.where(condition, values, torch.finfo(torch.float32).min),
+                    torch.where(condition, -2, flags),
+                    torch.where(condition, 2**40, -1),
+                    torch.where(condition, values, flags),
+                )
+
+        condition = torch.tensor([[True], [False]])
+        values = torch.tensor([0.5, 2.0, 4.25])
+        flags = torch.tensor([True, True, False])
+        self.assert_graph_matches(Select(), condition, values, flags)

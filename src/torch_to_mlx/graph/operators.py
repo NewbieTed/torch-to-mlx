@@ -223,6 +223,11 @@ def _cumsum(x, dim, *, dtype=None):
     return x if x.ndim == 0 else mx.cumsum(x, axis=dim)  # A scalar already equals its cumulative sum.
 
 
+def _where(condition, x, y, *, dtype):
+    # A PyTorch scalar may promote differently than an MLX scalar, so use the captured result dtype.
+    return mx.where(condition, mx.array(x, dtype=dtype), mx.array(y, dtype=dtype))
+
+
 def _softmax(x, dim, dtype=None):
     return mx.softmax(_cast(x, dtype), axis=dim, precise=True)  # Keep the requested softmax precision.
 
@@ -361,15 +366,20 @@ LOWERINGS = {
     "aten.type_as.default": lambda x, other: x.astype(other.dtype),  # Cast to the reference tensor's dtype.
     "aten.unsqueeze.default": mx.expand_dims,  # Insert a unit dimension at the same axis.
     "aten.view.default": mx.reshape,  # Preserve the logical shape without PyTorch storage semantics.
+    "aten.where.Scalar": _where,  # Select between scalar values using the exported dtype.
+    "aten.where.ScalarOther": _where,  # Select between a tensor and a scalar fill.
+    "aten.where.ScalarSelf": _where,  # Select between a scalar fill and a tensor.
+    "aten.where.self": _where,  # Select between broadcasted tensor values.
 }
 
 
 def _lowering(node):
     implementation = LOWERINGS.get(node.target) or LOWERINGS.get(str(node.target))
-    if implementation is _sub:
+    if implementation in (_sub, _where):
         # Use the export's dtype when PyTorch and MLX scalar promotion can differ.
-        dtype = DTYPES.get(node.meta["val"].dtype)
+        source_dtype = node.meta["val"].dtype
+        dtype = DTYPES.get(source_dtype)
         if dtype is None:
-            raise UnsupportedGraphError(f"unsupported result dtype for {node.name}: {node.meta['val'].dtype}")
+            raise UnsupportedGraphError(f"unsupported result dtype for {node.name}: {source_dtype}")
         return partial(implementation, dtype=dtype)
     return implementation
