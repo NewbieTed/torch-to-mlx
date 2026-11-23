@@ -300,6 +300,7 @@ LOWERINGS = {
     "aten.split.default": _split_sizes,  # Split by the requested output lengths.
     "aten.split.sizes": _split_sizes,  # Preserve the list-of-sizes overload.
     "aten.split_with_sizes.default": _split_sizes,  # Handle torch.export's explicit-size form.
+    "aten.tanh.default": mx.tanh,  # Apply the exported elementwise tanh, including soft caps.
     "aten.to.dtype": _cast,  # Map the source dtype to its MLX equivalent.
     "aten.to.dtype_layout": _cast,  # Validate layout and device before applying the dtype cast.
     "aten.transpose.int": mx.swapaxes,  # Swap exactly the two requested axes.

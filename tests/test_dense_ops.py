@@ -47,6 +47,14 @@ class DenseOperatorTests(unittest.TestCase):
         self.assert_graph_matches(Divide(), (x, y))
         self.assert_graph_matches(Divide(), (x.float(), y))
 
+    def test_tanh_keeps_the_exported_soft_cap(self):
+        class SoftCap(torch.nn.Module):
+            def forward(self, x):
+                return (x / 3.0).tanh() * 3.0
+
+        x = torch.tensor([-100.0, -3.0, 0.0, 3.0, 100.0])
+        self.assert_graph_matches(SoftCap(), (x,))
+
     def test_layer_norm_supports_last_axis_and_multiple_axes(self):
         class Normalize(torch.nn.Module):
             def __init__(self, norm):
