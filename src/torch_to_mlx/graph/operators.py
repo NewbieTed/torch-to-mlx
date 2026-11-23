@@ -161,10 +161,20 @@ def _full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=
     return mx.full(tuple(size), fill, dtype=mlx_dtype)
 
 
+def _new_ones(x, size, *, dtype=None, layout=None, device=None, pin_memory=None):
+    _source_options(layout, device, pin_memory)
+    return mx.ones(tuple(size), dtype=x.dtype if dtype is None else DTYPES[dtype])  # Inherit the source dtype.
+
+
 def _cast(x, dtype=None, non_blocking=False, copy=False, memory_format=None, *,
           layout=None, device=None, pin_memory=None):
     _source_options(layout, device, pin_memory)
     return x if dtype is None else x.astype(DTYPES[dtype])  # Source device options were validated above.
+
+
+def _to_device(x, device, dtype, non_blocking=False, copy=False, memory_format=None):
+    # The captured CPU device describes the source graph. Replay still uses the active MLX device.
+    return _cast(x, dtype, non_blocking, copy, memory_format, device=device)
 
 
 def _assert_metadata(x, size=None, stride=None, dtype=None, device=None, layout=None):
@@ -320,6 +330,7 @@ LOWERINGS = {
     "aten.mul.Tensor": mul,  # Use MLX broadcasting via array multiplication.
     "aten.ne.Scalar": mx.not_equal,  # Compare each element against a scalar.
     "aten.neg.default": neg,  # Negate the second half in decomposed rotary rotation.
+    "aten.new_ones.default": _new_ones,  # Allocate ones with the source tensor's default dtype.
     "aten.pow.Tensor_Scalar": pow,  # Apply the scalar exponent to each element.
     "aten.reshape.default": mx.reshape,  # Reshape by logical dimensions.
     "aten.rsqrt.default": mx.rsqrt,  # Keep the reciprocal square root as one operation.
@@ -335,6 +346,7 @@ LOWERINGS = {
     "aten.sub.Scalar": _sub,  # Subtract a scaled scalar in the captured result dtype.
     "aten.sub.Tensor": _sub,  # Subtract a scaled tensor with broadcasting.
     "aten.tanh.default": mx.tanh,  # Apply the exported elementwise tanh, including soft caps.
+    "aten.to.device": _to_device,  # Validate the source device and apply the requested dtype.
     "aten.to.dtype": _cast,  # Map the source dtype to its MLX equivalent.
     "aten.to.dtype_layout": _cast,  # Validate layout and device before applying the dtype cast.
     "aten.transpose.int": mx.swapaxes,  # Swap exactly the two requested axes.

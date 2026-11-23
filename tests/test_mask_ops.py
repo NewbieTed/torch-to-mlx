@@ -53,3 +53,11 @@ class MaskOperatorTests(unittest.TestCase):
                 return (torch.cumsum(x, dim=-1),)
 
         self.assert_graph_matches(ScalarSum(), torch.tensor(True))
+
+    def test_mask_allocation_inherits_dtype_and_accepts_overrides(self):
+        class Allocate(torch.nn.Module):
+            def forward(self, x):
+                mask = torch.ops.aten.to.device(x, torch.device("cpu"), torch.bool)
+                return x.new_ones((2, 3)), x.new_ones((), dtype=torch.bool), mask
+
+        self.assert_graph_matches(Allocate(), torch.tensor([0, 3, -2], dtype=torch.int64))
