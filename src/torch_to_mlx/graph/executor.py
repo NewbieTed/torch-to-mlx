@@ -1,4 +1,3 @@
-
 """Bind an exported PyTorch graph and replay it on the MLX backend."""
 
 from collections import defaultdict
@@ -14,7 +13,12 @@ from .rewrites.transformer import fuse_transformer_ops
 
 
 class MlxForward:
-    """Bind exported state once and replay the graph with flat MLX tensor inputs."""
+    """Bind model state once and replay the graph with flat MLX tensor inputs.
+
+    Rewrite supported patterns before checking operator coverage. At replay
+    time, graph placeholders bind either an input from the caller or an array
+    converted from the captured model state.
+    """
 
     def __init__(
         self, program, *, optimize_attention=True, optimize_transformer=True, prefix_index_input=None,
@@ -36,13 +40,13 @@ class MlxForward:
                 for spec in signature.input_specs
                 if spec.kind in (InputKind.BUFFER, InputKind.CONSTANT_TENSOR)
             }
-            graph, self.fused_attention_count = fuse_attention(graph, buffers)
+            graph, self.fused_attention_count = fuse_attention(graph, buffers)  # Fuse proven attention patterns.
         self.causal_attention_count = sum(
             node.target is fused_attention and node.args[-1] == "causal" for node in graph.nodes
         )
         self.transformer_fusion_counts = {}
         if optimize_transformer:
-            graph, self.transformer_fusion_counts = fuse_transformer_ops(graph)
+            graph, self.transformer_fusion_counts = fuse_transformer_ops(graph)  # Fuse RMSNorm, RoPE, and SwiGLU.
         self.nodes = tuple(graph.nodes)
         unsupported = defaultdict(list)
         for node in self.nodes:
@@ -84,10 +88,12 @@ class MlxForward:
                 if spec.kind == InputKind.PARAMETER and shared_parameters is not None
                 else converted
             )
+            # Reuse the actual MLX array object so archive export can share its storage.
             if tensor not in arrays:
                 arrays[tensor] = mx.array(tensor.detach().numpy())
             self.bound[node] = arrays[tensor]
 
+        # Only the designated arange input can turn an indexed read into a prefix slice.
         prefix = self.inputs[prefix_index_input][0] if prefix_index_input is not None else None
         self.prefix_selects = {
             node for node in self.nodes
@@ -100,6 +106,7 @@ class MlxForward:
             raise ValueError(f"expected {len(self.inputs)} inputs, got {len(inputs)}")
         values = dict(self.bound)
         for slot, ((node, shape, dtype), value) in enumerate(zip(self.inputs, inputs, strict=True)):
+            # Prefix length may change while tracing each fixed decode entry.
             shape_ok = (
                 value.ndim == 1 and 0 < value.size
                 if slot == self.prefix_index_input else value.shape == shape
@@ -113,9 +120,11 @@ class MlxForward:
                 args = map_arg(node.args, values.__getitem__)
                 kwargs = map_arg(node.kwargs, values.__getitem__)
                 try:
-                    implementation = _prefix_select if node in self.prefix_selects else _lowering(node)
+                    implementation = (  # Swap only proven prefix gathers for slices.
+                        _prefix_select if node in self.prefix_selects else _lowering(node)
+                    )
                     if implementation is _linear and not self.optimize_bias:
-                        implementation = _linear_unfused
+                        implementation = _linear_unfused  # Restore a separate bias add for comparisons.
                     values[node] = implementation(*args, **kwargs)
                 except (UnsupportedGraphError, TypeError, KeyError, ValueError) as error:
                     raise UnsupportedGraphError(f"{node.name} ({node.target}): {error}") from error

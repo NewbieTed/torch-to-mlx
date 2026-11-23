@@ -16,7 +16,11 @@ def build_artifact(
     optimize_attention=True, optimize_transformer=True, implicit_causal_prefill=True,
     optimize_bias=True, active_prefix=False, prefix_decode_steps=31,
 ):
-    """Export prefill and decode together and publish them only after both succeed."""
+    """Write one archive for the fixed prompt shape and its supported decode shapes.
+
+    The manifest records how to prepare inputs for the traces. Stage the
+    archive and manifest together so a failed capture leaves no partial artifact.
+    """
     output = Path(output)
     if output.exists():
         raise ValueError("output directory already exists")
@@ -31,7 +35,7 @@ def build_artifact(
         "prompt_length": prompt_length, "capacity": capacity, "dtype": "float32",
         "graph_archive": "model.mlxfn",
     }
-    prompt = [0] * prompt_length
+    prompt = [0] * prompt_length  # Example token IDs supply the input shape for tracing.
     with TemporaryDirectory(dir=output.parent) as tmp, mx.stream(mx.gpu):
         directory = Path(tmp) / "artifact"
         directory.mkdir()
@@ -65,10 +69,11 @@ def build_artifact(
             raise RuntimeError("active-prefix export requires fused attention and KV slices in every layer")
         manifest["decode_fused_attention_sites"] = decode.fused_attention_count
         manifest["decode_transformer_fusions"] = decode.transformer_fusion_counts
+
         def graph(*inputs):
             # Decode also receives the previous KV tensors, so its signature
             # is distinct from prefill even when the prompt is one token.
-            if len(inputs) == len(prompt_inputs):
+            if len(inputs) == len(prompt_inputs):  # Dispatch by argument count while tracing the archive.
                 return prefill(*inputs)
             return decode(*inputs)
 
@@ -80,6 +85,7 @@ def build_artifact(
         with mx.exporter(str(directory / manifest["graph_archive"]), graph) as exporter:
             exporter(*map(mx.array, prompt_inputs))
             if active_prefix:
+                # Trace each visible length while sharing the same capacity and weight arrays.
                 for position in range(first, end):
                     inputs = decode_inputs(0, position, capacity, active_prefix=True)
                     exporter(*map(mx.array, inputs), *decoder.cache)
@@ -87,5 +93,5 @@ def build_artifact(
                 exporter(*map(mx.array, inputs), *decoder.cache)
         manifest["build_seconds"] = perf_counter() - start
         (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        directory.rename(output)
+        directory.rename(output)  # Publish after the archive and manifest are both complete.
     return manifest

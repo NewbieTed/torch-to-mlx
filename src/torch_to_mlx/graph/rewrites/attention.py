@@ -1,4 +1,3 @@
-
 """Recognize decomposed inference attention in exported FX graphs."""
 
 from math import isfinite
@@ -10,11 +9,13 @@ from .patterns import op, rewrite_graph, tensor_shape
 
 
 def fused_attention(query, key, value, scale, mask):
-    result = mx.fast.scaled_dot_product_attention(query, key, value, scale=scale, mask=mask)
+    result = mx.fast.scaled_dot_product_attention(  # Fuse scores, masking, softmax, and value reduction.
+        query, key, value, scale=scale, mask=mask,
+    )
     if isinstance(mask, mx.array):
         # Eager softmax produces NaNs for rows made entirely of negative infinity.
         fully_masked = mx.all(mask == -float("inf"), axis=-1, keepdims=True)
-        result = mx.where(fully_masked, float("nan"), result)
+        result = mx.where(fully_masked, float("nan"), result)  # Preserve PyTorch's fully masked row result.
     return result
 
 
@@ -39,10 +40,11 @@ def _kv_source(node):
         or tensor_shape(node) != (batch, heads * group, length, width)
     ):
         return node, ()
-    return source, (node, expand, unsqueeze)
+    return source, (node, expand, unsqueeze)  # Give grouped attention the original KV heads.
 
 
 def _match(node):
+    """Match backward from the value matmul to the query-key score calculation."""
     if not op(node, "matmul.default", 2):
         return None
     probs, repeated_value = node.args
@@ -113,6 +115,7 @@ def fuse_attention(graph, constant_buffers=None):
             return None
         (query, key, value, scale, mask), removed = matched
         if mask is not None and mask.name in buffers and tensor_shape(query)[-2] == tensor_shape(key)[-2]:
+            # Check a captured constant once. A runtime mask may encode arbitrary restrictions.
             if mask.name not in causal:
                 tensor = buffers[mask.name]
                 shape = tuple(tensor.shape)
@@ -124,7 +127,7 @@ def fuse_attention(graph, constant_buffers=None):
             if causal[mask.name] and tensor_shape(mask)[-2:] == (
                 tensor_shape(query)[-2], tensor_shape(key)[-2]
             ):
-                return (query, key, value, scale, "causal"), removed
+                return (query, key, value, scale, "causal"), removed  # Replace the verified dense mask.
         return matched
 
     graph, counts = rewrite_graph(graph, ((match_causal, fused_attention),))

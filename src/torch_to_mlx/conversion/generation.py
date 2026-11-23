@@ -64,6 +64,7 @@ def generate_greedy(
         if use_cache:
             decoder = CachedDecoder(model, capacity)
         else:
+            # Pad once to keep an identical input shape while the uncached context grows.
             padded = np.zeros((1, capacity), dtype=np.int64)
             padded[0, :len(prompt)] = prompt
             program = capture(
@@ -73,6 +74,7 @@ def generate_greedy(
         for step in range(max_new_tokens):
             active_length = len(prompt) + len(generated)
             if use_cache:
+                # Prefill predicts the first token. Each decode then consumes the previous prediction.
                 last_logits = (
                     decoder.prefill(prompt) if step == 0
                     else decoder.step(generated[-1], active_length - 1)

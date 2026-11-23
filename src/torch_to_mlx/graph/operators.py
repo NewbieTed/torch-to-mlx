@@ -1,4 +1,3 @@
-
 """Operator mappings for PyTorch graphs lowered to MLX."""
 
 from operator import add, mul, neg, pow
@@ -23,18 +22,19 @@ class UnsupportedGraphError(ValueError):
 
 
 def _linear(x, weight, bias=None):
-    w = mx.swapaxes(weight, -1, -2)
-    return mx.matmul(x, w) if bias is None else mx.addmm(bias, x, w)
+    w = mx.swapaxes(weight, -1, -2)  # PyTorch stores weights as [out, in].
+    return mx.matmul(x, w) if bias is None else mx.addmm(bias, x, w)  # Fuse the bias into the matmul.
 
 
 def _linear_unfused(x, weight, bias=None):
+    """Keep the separate bias addition for benchmark comparisons."""
     result = mx.matmul(x, mx.swapaxes(weight, -1, -2))
     return result if bias is None else result + bias
 
 
 def _embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=False):
     # These options affect gradients only. Embedding forward is row selection.
-    return mx.take(weight, indices, axis=0)
+    return mx.take(weight, indices, axis=0)  # Gather one embedding row per token.
 
 
 def _slice(x, dim=0, start=None, end=None, step=1):
@@ -46,7 +46,7 @@ def _slice(x, dim=0, start=None, end=None, step=1):
     start, end, step = slice(start, end, step).indices(x.shape[dim])
     indices = [slice(None)] * x.ndim
     indices[dim] = slice(start, end, step)
-    return x[tuple(indices)]
+    return x[tuple(indices)]  # Lower the normalized ATen bounds to MLX indexing.
 
 
 def _expand(x, size, *, implicit=False):
@@ -54,7 +54,7 @@ def _expand(x, size, *, implicit=False):
     if leading < 0 or -1 in size[:leading]:
         raise UnsupportedGraphError(f"invalid expand from {x.shape} to {size}")
     shape = [x.shape[axis - leading] if dim == -1 else dim for axis, dim in enumerate(size)]
-    return mx.broadcast_to(x, tuple(shape))
+    return mx.broadcast_to(x, tuple(shape))  # Resolve PyTorch's -1 extents before broadcasting.
 
 
 def _source_options(layout, device, pin_memory):
@@ -72,13 +72,13 @@ def _arange_start(start, end, *, dtype=None, layout=None, device=None, pin_memor
     _source_options(layout, device, pin_memory)
     if dtype is None:
         dtype = torch.int64 if isinstance(start, int) and isinstance(end, int) else torch.float32
-    return mx.arange(start, end, dtype=DTYPES[dtype])
+    return mx.arange(start, end, dtype=DTYPES[dtype])  # Use the source dtype, including its inferred default.
 
 
 def _cast(x, dtype=None, non_blocking=False, copy=False, memory_format=None, *,
           layout=None, device=None, pin_memory=None):
     _source_options(layout, device, pin_memory)
-    return x if dtype is None else x.astype(DTYPES[dtype])
+    return x if dtype is None else x.astype(DTYPES[dtype])  # Source device options were validated above.
 
 
 def _assert_metadata(x, size=None, stride=None, dtype=None, device=None, layout=None):
@@ -94,7 +94,7 @@ def _assert_metadata(x, size=None, stride=None, dtype=None, device=None, layout=
 def _dropout(x, p, train):
     if train:
         raise UnsupportedGraphError("training dropout is unsupported")
-    return x
+    return x  # Evaluation-mode dropout is an identity.
 
 
 def _add(x, y, *, alpha=1):
@@ -102,58 +102,61 @@ def _add(x, y, *, alpha=1):
 
 
 def _mean(x, dim, keepdim=False, *, dtype=None):
-    return mx.mean(_cast(x, dtype), axis=tuple(dim) if dim else None, keepdims=keepdim)
+    return mx.mean(_cast(x, dtype), axis=tuple(dim) if dim else None, keepdims=keepdim)  # Cast before reducing.
 
 
 def _softmax(x, dim, dtype=None):
-    return mx.softmax(_cast(x, dtype), axis=dim, precise=True)
+    return mx.softmax(_cast(x, dtype), axis=dim, precise=True)  # Keep the requested softmax precision.
 
 
 def _index_copy(x, dim, index, source):
+    # MLX's scatter expects one destination index per source element.
     shape = [1] * x.ndim
     shape[dim] = index.shape[0]
     indices = mx.broadcast_to(index.reshape(shape), source.shape)
-    return mx.put_along_axis(x, indices, source, axis=dim)
+    return mx.put_along_axis(x, indices, source, axis=dim)  # Return updated cache data as a graph value.
 
 
 def _prefix_select(x, dim, index):
     # The caller promises that this designated input is arange(index.size).
-    return _slice(x, dim, 0, index.size)
+    return _slice(x, dim, 0, index.size)  # Read the contiguous prefix without a gather.
 
 
+# FX uses callable targets for our fused nodes and overload names for ATen nodes.
+# The table covers inference values. Autograd, storage aliases, and strides are out of scope.
 LOWERINGS = {
-    fused_attention: fused_attention,
-    **{implementation: implementation for _, implementation in TRANSFORMER_RULES},
-    "aten._assert_tensor_metadata.default": _assert_metadata,
-    "aten.add.Tensor": _add,
-    "aten.alias.default": lambda x: x,
-    "aten.arange.default": _arange,
-    "aten.arange.start": _arange_start,
-    "aten.cat.default": lambda tensors, dim=0: mx.concatenate(tensors, axis=dim),
-    "aten.contiguous.default": lambda x, *, memory_format=None: x,
-    "aten.cos.default": mx.cos,
-    "aten.dropout.default": _dropout,
-    "aten.embedding.default": _embedding,
-    "aten.expand.default": _expand,
-    "aten.index_copy.default": _index_copy,
-    "aten.index_select.default": lambda x, dim, index: mx.take(x, index, axis=dim),
-    "aten.linear.default": _linear,
-    "aten.matmul.default": mx.matmul,
-    "aten.mean.dim": _mean,
-    "aten.mul.Tensor": mul,
-    "aten.neg.default": neg,
-    "aten.pow.Tensor_Scalar": pow,
-    "aten.reshape.default": mx.reshape,
-    "aten.rsqrt.default": mx.rsqrt,
-    "aten.silu.default": lambda x: x * mx.sigmoid(x),
-    "aten.sin.default": mx.sin,
-    "aten.slice.Tensor": _slice,
-    "aten.softmax.int": _softmax,
-    "aten.to.dtype": _cast,
-    "aten.to.dtype_layout": _cast,
-    "aten.transpose.int": mx.swapaxes,
-    "aten.unsqueeze.default": mx.expand_dims,
-    "aten.view.default": mx.reshape,
+    fused_attention: fused_attention,  # Run the recognized attention block as one MLX primitive.
+    **{implementation: implementation for _, implementation in TRANSFORMER_RULES},  # Run fused transformer blocks.
+    "aten._assert_tensor_metadata.default": _assert_metadata,  # Check captured tensor assumptions.
+    "aten.add.Tensor": _add,  # Apply PyTorch's optional alpha to the second operand.
+    "aten.alias.default": lambda x: x,  # Reuse the same value in the stateless graph.
+    "aten.arange.default": _arange,  # Supply the implicit start of zero.
+    "aten.arange.start": _arange_start,  # Preserve PyTorch's range dtype inference.
+    "aten.cat.default": lambda tensors, dim=0: mx.concatenate(tensors, axis=dim),  # Map dim to axis.
+    "aten.contiguous.default": lambda x, *, memory_format=None: x,  # Keep the logical values for MLX.
+    "aten.cos.default": mx.cos,  # Compute the cosine component of rotary angles.
+    "aten.dropout.default": _dropout,  # Drop the operation only in evaluation mode.
+    "aten.embedding.default": _embedding,  # Gather the requested weight rows.
+    "aten.expand.default": _expand,  # Broadcast with PyTorch's retained extents.
+    "aten.index_copy.default": _index_copy,  # Scatter updates into the fixed-capacity cache.
+    "aten.index_select.default": lambda x, dim, index: mx.take(x, index, axis=dim),  # General indexed gather.
+    "aten.linear.default": _linear,  # Fuse matmul and bias when bias is present.
+    "aten.matmul.default": mx.matmul,  # Preserve batched matrix multiplication.
+    "aten.mean.dim": _mean,  # Preserve reduction axes, dimensions, and dtype.
+    "aten.mul.Tensor": mul,  # Use MLX broadcasting via array multiplication.
+    "aten.neg.default": neg,  # Negate the second half in decomposed rotary rotation.
+    "aten.pow.Tensor_Scalar": pow,  # Apply the scalar exponent to each element.
+    "aten.reshape.default": mx.reshape,  # Reshape by logical dimensions.
+    "aten.rsqrt.default": mx.rsqrt,  # Keep the reciprocal square root as one operation.
+    "aten.silu.default": lambda x: x * mx.sigmoid(x),  # SiLU fallback when SwiGLU fusion cannot match.
+    "aten.sin.default": mx.sin,  # Compute the sine component of rotary angles.
+    "aten.slice.Tensor": _slice,  # Clamp PyTorch's open-ended bounds to the tensor size.
+    "aten.softmax.int": _softmax,  # Keep the requested axis and dtype.
+    "aten.to.dtype": _cast,  # Map the source dtype to its MLX equivalent.
+    "aten.to.dtype_layout": _cast,  # Validate layout and device before applying the dtype cast.
+    "aten.transpose.int": mx.swapaxes,  # Swap exactly the two requested axes.
+    "aten.unsqueeze.default": mx.expand_dims,  # Insert a unit dimension at the same axis.
+    "aten.view.default": mx.reshape,  # Preserve the logical shape without PyTorch storage semantics.
 }
 
 

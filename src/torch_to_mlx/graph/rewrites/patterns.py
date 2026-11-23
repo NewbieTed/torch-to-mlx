@@ -1,4 +1,3 @@
-
 """Shared FX pattern matching and graph replacement helpers."""
 
 from copy import deepcopy
@@ -8,6 +7,7 @@ from torch.fx import Node
 
 
 def op(node, target, *arities):
+    """Match an exact ATen overload and its supported positional signature."""
     return (
         isinstance(node, Node) and node.op == "call_function"
         and str(node.target) == "aten." + target
@@ -16,6 +16,7 @@ def op(node, target, *arities):
 
 
 def tensor_shape(node):
+    """Return the static float32 shape required by the fusion rules."""
     value = node.meta.get("val") if isinstance(node, Node) else None
     if isinstance(value, torch.Tensor) and value.dtype == torch.float32:
         shape = tuple(value.shape)
@@ -25,8 +26,12 @@ def tensor_shape(node):
 
 
 def rewrite_graph(graph, rules):
-    """Replace recognized expressions and keep intermediate nodes with other users."""
-    graph = deepcopy(graph)
+    """Apply the first matching rule at each node on a copy of the capture.
+
+    Matchers return replacement inputs and the matched nodes in consumer-first
+    order. Only nodes with no remaining users are removed.
+    """
+    graph = deepcopy(graph)  # Keep the original PyTorch export executable for comparisons.
     counts = {replacement.__name__: 0 for _, replacement in rules}
     for node in tuple(graph.nodes):
         if not node.users:
@@ -39,9 +44,9 @@ def rewrite_graph(graph, rules):
             continue
         inputs, matched = match
         with graph.inserting_before(node):
-            replacement = graph.call_function(implementation, inputs)
+            replacement = graph.call_function(implementation, inputs)  # Insert the fused MLX callable.
             replacement.meta = node.meta.copy()
-        node.replace_all_uses_with(replacement)
+        node.replace_all_uses_with(replacement)  # Preserve every consumer of the final result.
         graph.erase_node(node)
         for original in dict.fromkeys(matched):
             for user in tuple(original.users):

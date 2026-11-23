@@ -9,7 +9,11 @@ from ..runtime.decoder import MlxDecoder, decode_inputs, prefill_inputs
 
 
 class CachedDecoder(MlxDecoder):
-    """Prefill at the prompt length and reuse a fixed-capacity decode graph."""
+    """Capture model calls on demand, then delegate execution to the MLX runtime.
+
+    Prefill specializes to the prompt length. Decode specializes to a single
+    token and the cache capacity. Both captures bind the same model parameters.
+    """
 
     def __init__(
         self, model, capacity, *, optimize_attention=True, optimize_transformer=True,
@@ -23,20 +27,23 @@ class CachedDecoder(MlxDecoder):
         self.optimize_attention = optimize_attention
         self.optimize_transformer = optimize_transformer
         self.optimize_bias = optimize_bias
-        self.shared_parameters = {}
+        self.shared_parameters = {}  # Keep one MLX array per source parameter across captures.
 
     def export_prefill(self, inputs):
         wrapper = None
         if self.implicit_causal_prefill:
-            wrapper = self.adapter.cached_forward(causal_length=inputs[0].shape[1])
+            wrapper = self.adapter.cached_forward(  # Make the causal mask provable at export time.
+                causal_length=inputs[0].shape[1],
+            )
         return self._export(inputs, wrapper=wrapper)
 
     def export_decode(self, inputs, *, active_prefix=False):
+        # PyTorch only needs the cache shape and dtype to capture a decode step.
         examples = [torch.zeros(tensor.shape, dtype=torch.float32) for tensor in self.cache]
         wrapper = self.adapter.cached_forward(active_prefix=True) if active_prefix else self.wrapper
         return self._export(
             inputs, examples, wrapper=wrapper,
-            prefix_index_input=2 if active_prefix else None,
+            prefix_index_input=2 if active_prefix else None,  # The third input then describes the KV slice.
         )
 
     def _export(self, inputs, cache=(), *, wrapper=None, prefix_index_input=None):
@@ -56,7 +63,7 @@ class CachedDecoder(MlxDecoder):
             prefill_inputs(prompt, implicit_causal=self.implicit_causal_prefill),
         )
         logits = super().prefill(prompt)
-        self.prefill_graph = None
+        self.prefill_graph = None  # Release this prompt's trace while retaining the shared weights.
         return logits
 
     def step(self, token, position):

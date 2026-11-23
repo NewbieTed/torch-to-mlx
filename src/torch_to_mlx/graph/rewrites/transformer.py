@@ -10,7 +10,7 @@ from .patterns import op, rewrite_graph, tensor_shape
 
 
 def rms_norm(x, weight, eps):
-    return mx.fast.rms_norm(x, weight, eps)
+    return mx.fast.rms_norm(x, weight, eps)  # Replace square, mean, rsqrt, and scaling with one kernel.
 
 
 @cache
@@ -29,8 +29,9 @@ def _swiglu_kernel():
 
 def swiglu(gate, up):
     if mx.default_device() == mx.cpu:
-        return (gate * mx.sigmoid(gate)) * up
-    (out,) = _swiglu_kernel()(
+        return (gate * mx.sigmoid(gate)) * up  # Use the same gate math on CPU.
+    # Export preserves this custom kernel. A compiled Python expression is traced as separate ops.
+    (out,) = _swiglu_kernel()(  # Fuse the SiLU activation and the multiply in one Metal pass.
         inputs=[gate, up, gate.size], output_shapes=[gate.shape], output_dtypes=[gate.dtype],
         grid=(gate.size, 1, 1), threadgroup=(min(gate.size, 256), 1, 1),
     )
@@ -49,19 +50,20 @@ def _rotary_kernel():
             uint d = i % width;
             uint half_width = width / 2;
             uint row = i / width;
-            uint trig = ((row / (heads * length)) * length + row % length) * width + d;
-            float rotated = d < half_width ? -x[i + half_width] : x[i - half_width];
+            uint trig = ((row / (heads * length)) * length + row % length) * width + d; // Share angles across heads.
+            float rotated = d < half_width ? -x[i + half_width] : x[i - half_width]; // Rotate [-second, first].
             out[i] = x[i] * cosines[trig] + rotated * sines[trig];
         """,
     )
 
 
 def rotary_half(x, cosines, sines):
+    """Use the input angle tables and fuse only the rotation and blend."""
     if mx.default_device() == mx.cpu:
         first, second = mx.split(x, 2, axis=-1)
-        return x * cosines + mx.concatenate((-second, first), axis=-1) * sines
+        return x * cosines + mx.concatenate((-second, first), axis=-1) * sines  # CPU expansion.
     _, heads, length, width = x.shape
-    (out,) = _rotary_kernel()(
+    (out,) = _rotary_kernel()(  # Replace half slicing, negation, concatenation, and blending.
         inputs=[x, cosines, sines, heads, length, width, x.size],
         output_shapes=[x.shape], output_dtypes=[x.dtype],
         grid=(x.size, 1, 1), threadgroup=(min(x.size, 256), 1, 1),
@@ -77,6 +79,7 @@ def _identity_cast(node):
 
 
 def _rms_norm(node):
+    """Match a last-axis RMS reduction with a per-feature learned scale."""
     if not op(node, "mul.Tensor", 2):
         return None
     for norm, weight in (node.args, node.args[::-1]):
@@ -104,7 +107,7 @@ def _rms_norm(node):
             shape and isinstance(axes, (list, tuple)) and tuple(axes) in ((-1,), (len(shape) - 1,))
             and keepdim is True and tensor_shape(weight) == (shape[-1],) and tensor_shape(node) == shape
         ):
-            return (x, weight, float(eps)), (*cast, norm, reciprocal, offset, mean, squared)
+            return (x, weight, float(eps)), (*cast, norm, reciprocal, offset, mean, squared)  # Fuse the RMS block.
     return None
 
 
@@ -116,7 +119,7 @@ def _swiglu(node):
             gate = activation.args[0]
             shape = tensor_shape(gate)
             if shape and shape == tensor_shape(up) == tensor_shape(node):
-                return (gate, up), (activation,)
+                return (gate, up), (activation,)  # Replace SiLU followed by the gate product.
     return None
 
 
@@ -130,6 +133,7 @@ def _half_slice(node, x, start, end):
 
 
 def _rotary_half(node):
+    """Match the exact half-rotation convention and shared per-token angle shapes."""
     if not op(node, "add.Tensor", 2):
         return None
     direct, rotation = node.args
@@ -157,7 +161,7 @@ def _rotary_half(node):
         return None
     if not _half_slice(second, x, half, lambda end: end >= width):
         return None
-    return (x, cosines, sines), (direct, rotation, cat, negated, first, second)
+    return (x, cosines, sines), (direct, rotation, cat, negated, first, second)  # Reuse the supplied angles.
 
 
 TRANSFORMER_RULES = ((_rms_norm, rms_norm), (_rotary_half, rotary_half), (_swiglu, swiglu))
