@@ -4,6 +4,7 @@ from math import prod
 from operator import add, getitem, mul, neg, pow
 
 import mlx.core as mx
+import mlx.nn as nn
 import torch
 
 from .rewrites.attention import fused_attention
@@ -48,6 +49,14 @@ def _layer_norm(x, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_ena
     flat_weight = None if weight is None else weight.reshape((width,))
     flat_bias = None if bias is None else bias.reshape((width,))
     return mx.fast.layer_norm(flattened, flat_weight, flat_bias, eps).reshape(x.shape)
+
+
+def _gelu(x, *, approximate="none"):
+    if approximate == "none":
+        return nn.gelu(x)  # Use MLX's error-function GELU for the exact PyTorch variant.
+    if approximate == "tanh":
+        return nn.gelu_approx(x)  # Use MLX's tanh approximation to match the captured variant.
+    raise UnsupportedGraphError(f"unsupported GELU approximation: {approximate}")
 
 
 def _embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=False):
@@ -252,6 +261,7 @@ LOWERINGS = {
     "aten.index_copy.default": _index_copy,  # Scatter updates into the fixed-capacity cache.
     "aten.index_select.default": lambda x, dim, index: mx.take(x, index, axis=dim),  # General indexed gather.
     "aten.layer_norm.default": _layer_norm,  # Use fast MLX normalization for the requested trailing axes.
+    "aten.gelu.default": _gelu,
     "aten.linear.default": _linear,  # Fuse matmul and bias when bias is present.
     "aten.matmul.default": mx.matmul,  # Preserve batched matrix multiplication.
     "aten.mean.dim": _mean,  # Preserve reduction axes, dimensions, and dtype.

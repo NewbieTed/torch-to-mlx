@@ -37,3 +37,17 @@ class DenseOperatorTests(unittest.TestCase):
                         if bias:
                             norm.bias.copy_(torch.randn(shape, generator=generator))
                 self.assert_graph_matches(Normalize(norm), (source,))
+
+    def test_gelu_preserves_approximation(self):
+        class Activate(torch.nn.Module):
+            def __init__(self, approximation):
+                super().__init__()
+                self.approximation = approximation
+
+            def forward(self, x):
+                return torch.nn.functional.gelu(x, approximate=self.approximation)
+
+        x = torch.linspace(-6, 6, 97)
+        for approximation in ("none", "tanh"):
+            with self.subTest(approximation=approximation):
+                self.assert_graph_matches(Activate(approximation), (x,))
