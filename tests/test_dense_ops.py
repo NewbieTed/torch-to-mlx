@@ -51,3 +51,20 @@ class DenseOperatorTests(unittest.TestCase):
         for approximation in ("none", "tanh"):
             with self.subTest(approximation=approximation):
                 self.assert_graph_matches(Activate(approximation), (x,))
+
+    def test_addmm_fuses_broadcast_bias_and_preserves_scaling(self):
+        class Project(torch.nn.Module):
+            def __init__(self, beta):
+                super().__init__()
+                self.beta = beta
+
+            def forward(self, bias, x, weight):
+                return torch.addmm(bias, x, weight, alpha=-0.75, beta=self.beta)
+
+        generator = torch.Generator().manual_seed(34)
+        x = torch.randn(3, 5, generator=generator)
+        weight = torch.randn(5, 4, generator=generator)
+        bias = torch.randn(4, generator=generator)
+        self.assert_graph_matches(Project(0.5), (bias, x, weight))
+        nonfinite_bias = torch.tensor([float("nan"), float("inf"), -float("inf"), 5.0])
+        self.assert_graph_matches(Project(0), (nonfinite_bias, x, weight))

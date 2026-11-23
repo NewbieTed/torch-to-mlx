@@ -34,6 +34,14 @@ def _linear_unfused(x, weight, bias=None):
     return result if bias is None else result + bias
 
 
+def _addmm(bias, mat1, mat2, *, beta=1, alpha=1):
+    if beta == 0:
+        # PyTorch ignores the bias entirely at beta=0, including any NaNs or infinities.
+        product = mx.matmul(mat1, mat2)
+        return product if alpha == 1 else product * alpha
+    return mx.addmm(bias, mat1, mat2, alpha=alpha, beta=beta)  # Fuse the scaled bias and product.
+
+
 def _layer_norm(x, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_enable=True):
     shape = tuple(normalized_shape)
     if not shape or x.shape[-len(shape):] != shape:
@@ -248,6 +256,7 @@ LOWERINGS = {
     getitem: _tuple_getitem,  # FX uses Python getitem to unpack multi-output operators.
     "aten._assert_tensor_metadata.default": _assert_metadata,  # Check captured tensor assumptions.
     "aten.add.Tensor": _add,  # Apply PyTorch's optional alpha to the second operand.
+    "aten.addmm.default": _addmm,  # Lower captured matrix multiplication with scaled bias.
     "aten.alias.default": lambda x: x,  # Reuse the same value in the stateless graph.
     "aten.arange.default": _arange,  # Supply the implicit start of zero.
     "aten.arange.start": _arange_start,  # Preserve PyTorch's range dtype inference.
@@ -258,10 +267,10 @@ LOWERINGS = {
     "aten.dropout.default": _dropout,  # Drop the operation only in evaluation mode.
     "aten.embedding.default": _embedding,  # Gather the requested weight rows.
     "aten.expand.default": _expand,  # Broadcast with PyTorch's retained extents.
+    "aten.gelu.default": _gelu,  # Preserve exact versus tanh GELU.
     "aten.index_copy.default": _index_copy,  # Scatter updates into the fixed-capacity cache.
     "aten.index_select.default": lambda x, dim, index: mx.take(x, index, axis=dim),  # General indexed gather.
     "aten.layer_norm.default": _layer_norm,  # Use fast MLX normalization for the requested trailing axes.
-    "aten.gelu.default": _gelu,
     "aten.linear.default": _linear,  # Fuse matmul and bias when bias is present.
     "aten.matmul.default": mx.matmul,  # Preserve batched matrix multiplication.
     "aten.mean.dim": _mean,  # Preserve reduction axes, dimensions, and dtype.
