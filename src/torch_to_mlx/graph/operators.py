@@ -1,5 +1,6 @@
 """Operator mappings for PyTorch graphs lowered to MLX."""
 
+from math import prod
 from operator import add, getitem, mul, neg, pow
 
 import mlx.core as mx
@@ -30,6 +31,23 @@ def _linear_unfused(x, weight, bias=None):
     """Keep the separate bias addition for benchmark comparisons."""
     result = mx.matmul(x, mx.swapaxes(weight, -1, -2))
     return result if bias is None else result + bias
+
+
+def _layer_norm(x, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_enable=True):
+    shape = tuple(normalized_shape)
+    if not shape or x.shape[-len(shape):] != shape:
+        raise UnsupportedGraphError("LayerNorm shape must match the trailing input axes")
+    if any(tensor is not None and tensor.shape != shape for tensor in (weight, bias)):
+        raise UnsupportedGraphError("LayerNorm weight and bias must match the normalized shape")
+    if len(shape) == 1:
+        return mx.fast.layer_norm(x, weight, bias, eps)  # Normalize the last axis in one MLX operation.
+
+    # MLX normalizes one axis, so combine the requested trailing axes for PyTorch's multi-axis case.
+    width = prod(shape)
+    flattened = x.reshape((*x.shape[:-len(shape)], width))
+    flat_weight = None if weight is None else weight.reshape((width,))
+    flat_bias = None if bias is None else bias.reshape((width,))
+    return mx.fast.layer_norm(flattened, flat_weight, flat_bias, eps).reshape(x.shape)
 
 
 def _embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=False):
@@ -233,6 +251,7 @@ LOWERINGS = {
     "aten.expand.default": _expand,  # Broadcast with PyTorch's retained extents.
     "aten.index_copy.default": _index_copy,  # Scatter updates into the fixed-capacity cache.
     "aten.index_select.default": lambda x, dim, index: mx.take(x, index, axis=dim),  # General indexed gather.
+    "aten.layer_norm.default": _layer_norm,  # Use fast MLX normalization for the requested trailing axes.
     "aten.linear.default": _linear,  # Fuse matmul and bias when bias is present.
     "aten.matmul.default": mx.matmul,  # Preserve batched matrix multiplication.
     "aten.mean.dim": _mean,  # Preserve reduction axes, dimensions, and dtype.
