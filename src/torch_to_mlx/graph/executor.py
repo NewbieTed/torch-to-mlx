@@ -1,0 +1,133 @@
+"""Bind an exported PyTorch graph and replay it on the MLX backend."""
+
+from collections import defaultdict
+
+import mlx.core as mx
+import torch
+from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
+from torch.fx import map_arg
+
+from .operators import DTYPES, UnsupportedGraphError, _linear, _linear_unfused, _lowering, _prefix_select
+from .rewrites.attention import fuse_attention, fused_attention
+from .rewrites.transformer import fuse_transformer_ops
+
+
+class MlxForward:
+    """Bind model state once and replay the graph with flat MLX tensor inputs.
+
+    Rewrite supported patterns before checking operator coverage. At replay
+    time, graph placeholders bind either an input from the caller or an array
+    converted from the captured model state.
+    """
+
+    def __init__(
+        self, program, *, optimize_attention=True, optimize_transformer=True, prefix_index_input=None,
+        optimize_bias=True, shared_parameters=None,
+    ):
+        signature = program.graph_signature
+        if program.range_constraints:
+            raise UnsupportedGraphError("only fixed input shapes are supported")
+        if any(spec.kind != OutputKind.USER_OUTPUT for spec in signature.output_specs):
+            raise UnsupportedGraphError("only stateless user outputs are supported")
+
+        graph = program.graph
+        self.fused_attention_count = 0
+        if optimize_attention:
+            buffers = {
+                spec.arg.name: (
+                    program.state_dict[spec.target] if spec.persistent else program.constants[spec.target]
+                )
+                for spec in signature.input_specs
+                if spec.kind in (InputKind.BUFFER, InputKind.CONSTANT_TENSOR)
+            }
+            graph, self.fused_attention_count = fuse_attention(graph, buffers)  # Fuse proven attention patterns.
+        self.causal_attention_count = sum(
+            node.target is fused_attention and node.args[-1] == "causal" for node in graph.nodes
+        )
+        self.transformer_fusion_counts = {}
+        if optimize_transformer:
+            graph, self.transformer_fusion_counts = fuse_transformer_ops(graph)  # Fuse RMSNorm, RoPE, and SwiGLU.
+        self.nodes = tuple(graph.nodes)
+        unsupported = defaultdict(list)
+        for node in self.nodes:
+            if node.op == "call_function" and _lowering(node) is None:
+                unsupported[str(node.target)].append(node.name)
+            elif node.op not in {"placeholder", "call_function", "output"}:
+                unsupported[node.op].append(node.name)
+        if unsupported:
+            details = ", ".join(f"{op}: {', '.join(names[:3])}" for op, names in unsupported.items())
+            raise UnsupportedGraphError(f"missing lowerings ({details})")
+
+        self.bound = {}
+        self.inputs = []
+        self.prefix_index_input = prefix_index_input
+        self.optimize_bias = optimize_bias
+        placeholders = [node for node in self.nodes if node.op == "placeholder"]
+        converted = {}
+        for node, spec in zip(placeholders, signature.input_specs, strict=True):
+            if not isinstance(spec.arg, TensorArgument) or spec.arg.name != node.name:
+                raise UnsupportedGraphError(f"expected a tensor at placeholder {node.name}")
+            if spec.kind == InputKind.USER_INPUT:
+                val = node.meta["val"]
+                if val.dtype not in DTYPES or any(type(dim) is not int for dim in val.shape):
+                    raise UnsupportedGraphError(f"unsupported input {node.name}: {val.shape}, {val.dtype}")
+                self.inputs.append((node, tuple(val.shape), DTYPES[val.dtype]))
+                continue
+            if spec.kind == InputKind.PARAMETER or (spec.kind == InputKind.BUFFER and spec.persistent):
+                tensor = program.state_dict[spec.target]
+            elif spec.kind in {InputKind.BUFFER, InputKind.CONSTANT_TENSOR}:
+                tensor = program.constants[spec.target]
+            else:
+                raise UnsupportedGraphError(f"unsupported input kind {spec.kind} at {node.name}")
+            if tensor.device.type != "cpu" or tensor.layout != torch.strided or tensor.dtype not in DTYPES:
+                raise UnsupportedGraphError(f"unsupported tensor for {spec.target}: {tensor.device}, {tensor.dtype}")
+            # Tied parameters can appear under several names and in multiple
+            # captures of the same model. Buffers stay local to each graph.
+            arrays = (
+                shared_parameters
+                if spec.kind == InputKind.PARAMETER and shared_parameters is not None
+                else converted
+            )
+            # Reuse the actual MLX array object so archive export can share its storage.
+            if tensor not in arrays:
+                arrays[tensor] = mx.array(tensor.detach().numpy())
+            self.bound[node] = arrays[tensor]
+
+        # Only the designated arange input can turn an indexed read into a prefix slice.
+        prefix = self.inputs[prefix_index_input][0] if prefix_index_input is not None else None
+        self.prefix_selects = {
+            node for node in self.nodes
+            if prefix is not None and str(node.target) == "aten.index_select.default"
+            and not node.kwargs and len(node.args) == 3 and node.args[2] is prefix
+        }
+
+    def __call__(self, *inputs):
+        if len(inputs) != len(self.inputs):
+            raise ValueError(f"expected {len(self.inputs)} inputs, got {len(inputs)}")
+        values = dict(self.bound)
+        for slot, ((node, shape, dtype), value) in enumerate(zip(self.inputs, inputs, strict=True)):
+            # Prefix length may change while tracing each fixed decode entry.
+            shape_ok = (
+                value.ndim == 1 and 0 < value.size
+                if slot == self.prefix_index_input else value.shape == shape
+            )
+            if value.dtype != dtype or not shape_ok:
+                raise ValueError(f"{node.name} must have shape {shape} and dtype {dtype}")
+            values[node] = value
+
+        for node in self.nodes:
+            if node.op == "call_function":
+                args = map_arg(node.args, values.__getitem__)
+                kwargs = map_arg(node.kwargs, values.__getitem__)
+                try:
+                    implementation = (  # Swap only proven prefix gathers for slices.
+                        _prefix_select if node in self.prefix_selects else _lowering(node)
+                    )
+                    if implementation is _linear and not self.optimize_bias:
+                        implementation = _linear_unfused  # Restore a separate bias add for comparisons.
+                    values[node] = implementation(*args, **kwargs)
+                except (UnsupportedGraphError, TypeError, KeyError, ValueError) as error:
+                    raise UnsupportedGraphError(f"{node.name} ({node.target}): {error}") from error
+            elif node.op == "output":
+                return map_arg(node.args[0], values.__getitem__)
+        raise UnsupportedGraphError("graph has no output")
