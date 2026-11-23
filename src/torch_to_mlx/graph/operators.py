@@ -1,5 +1,6 @@
 """Operator mappings for PyTorch graphs lowered to MLX."""
 
+from functools import partial
 from math import prod
 from operator import add, getitem, mul, neg, pow
 
@@ -186,6 +187,12 @@ def _add(x, y, *, alpha=1):
     return add(x, y if alpha == 1 else y * alpha)
 
 
+def _sub(x, y, *, alpha=1, dtype):
+    # Promote both operands before applying alpha so a narrower integer does not overflow early.
+    x, y = mx.array(x, dtype=dtype), mx.array(y, dtype=dtype)
+    return mx.subtract(x, y if alpha == 1 else y * alpha)
+
+
 def _mean(x, dim, keepdim=False, *, dtype=None):
     return mx.mean(_cast(x, dtype), axis=tuple(dim) if dim else None, keepdims=keepdim)  # Cast before reducing.
 
@@ -263,6 +270,7 @@ LOWERINGS = {
     fused_attention: fused_attention,  # Run the recognized attention block as one MLX primitive.
     **{implementation: implementation for _, implementation in TRANSFORMER_RULES},  # Run fused transformer blocks.
     getitem: _tuple_getitem,  # FX uses Python getitem to unpack multi-output operators.
+    "aten.__and__.Tensor": mx.bitwise_and,  # Combine boolean masks or integer bit fields.
     "aten._assert_tensor_metadata.default": _assert_metadata,  # Check captured tensor assumptions.
     "aten.add.Tensor": _add,  # Apply PyTorch's optional alpha to the second operand.
     "aten.addmm.default": _addmm,  # Lower captured matrix multiplication with scaled bias.
@@ -278,17 +286,21 @@ LOWERINGS = {
     "aten.div.Tensor": mx.divide,  # Apply broadcasted true division, including integral inputs.
     "aten.dropout.default": _dropout,  # Drop the operation only in evaluation mode.
     "aten.embedding.default": _embedding,  # Gather the requested weight rows.
+    "aten.eq.Tensor": mx.equal,  # Compare broadcasted tensor values for equality.
     "aten.expand.default": _expand,  # Broadcast with PyTorch's retained extents.
     "aten.full.default": _full,  # Preserve the source fill value, shape, and dtype.
     "aten.gelu.default": _gelu,  # Preserve exact versus tanh GELU.
+    "aten.gt.Tensor": mx.greater,  # Compare window bounds after broadcasting.
     "aten.index_copy.default": _index_copy,  # Scatter updates into the fixed-capacity cache.
     "aten.index_select.default": lambda x, dim, index: mx.take(x, index, axis=dim),  # General indexed gather.
     "aten.layer_norm.default": _layer_norm,  # Use fast MLX normalization for the requested trailing axes.
+    "aten.le.Tensor": mx.less_equal,  # Compare inclusive causal bounds after broadcasting.
     "aten.lift_fresh_copy.default": lambda x: x,  # Reuse the lifted value because storage identity is unobservable.
     "aten.linear.default": _linear,  # Fuse matmul and bias when bias is present.
     "aten.matmul.default": mx.matmul,  # Preserve batched matrix multiplication.
     "aten.mean.dim": _mean,  # Preserve reduction axes, dimensions, and dtype.
     "aten.mul.Tensor": mul,  # Use MLX broadcasting via array multiplication.
+    "aten.ne.Scalar": mx.not_equal,  # Compare each element against a scalar.
     "aten.neg.default": neg,  # Negate the second half in decomposed rotary rotation.
     "aten.pow.Tensor_Scalar": pow,  # Apply the scalar exponent to each element.
     "aten.reshape.default": mx.reshape,  # Reshape by logical dimensions.
@@ -302,6 +314,8 @@ LOWERINGS = {
     "aten.split.default": _split_sizes,  # Split by the requested output lengths.
     "aten.split.sizes": _split_sizes,  # Preserve the list-of-sizes overload.
     "aten.split_with_sizes.default": _split_sizes,  # Handle torch.export's explicit-size form.
+    "aten.sub.Scalar": _sub,  # Subtract a scaled scalar in the captured result dtype.
+    "aten.sub.Tensor": _sub,  # Subtract a scaled tensor with broadcasting.
     "aten.tanh.default": mx.tanh,  # Apply the exported elementwise tanh, including soft caps.
     "aten.to.dtype": _cast,  # Map the source dtype to its MLX equivalent.
     "aten.to.dtype_layout": _cast,  # Validate layout and device before applying the dtype cast.
@@ -313,4 +327,11 @@ LOWERINGS = {
 
 
 def _lowering(node):
-    return LOWERINGS.get(node.target) or LOWERINGS.get(str(node.target))
+    implementation = LOWERINGS.get(node.target) or LOWERINGS.get(str(node.target))
+    if implementation is _sub:
+        # Use the export's dtype when PyTorch and MLX scalar promotion can differ.
+        dtype = DTYPES.get(node.meta["val"].dtype)
+        if dtype is None:
+            raise UnsupportedGraphError(f"unsupported result dtype for {node.name}: {node.meta['val'].dtype}")
+        return partial(implementation, dtype=dtype)
+    return implementation
