@@ -14,6 +14,12 @@ Active-prefix decoding is available as an export option.
 New artifacts save prefill and decode traces in one MLX archive with shared
 model weights. The runtime also accepts older two-file artifacts.
 
+The Python conversion API also accepts GPT-2 and Gemma 2 models through the
+same operator pipeline. Fixed-shape FP32, batch-one cached generation and
+archive reload are verified on tiny random models. Gemma 2 applies its
+configured sliding-window and full-attention masks while retaining a
+fixed-capacity cache. The CLI model loader continues to select Qwen2.
+
 ## Quick start
 
 Use Python 3.12 on an Apple silicon Mac with a macOS version supported by MLX.

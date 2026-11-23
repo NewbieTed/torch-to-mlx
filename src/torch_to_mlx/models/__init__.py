@@ -9,4 +9,8 @@ def adapter_for(model) -> DecoderAdapter:
         from .qwen2 import Qwen2Adapter
 
         return Qwen2Adapter(model)
+    if architecture in {"gpt2", "gemma2"}:
+        from .causal import CausalAdapter
+
+        return CausalAdapter(model)
     raise ValueError(f"no autoregressive capture adapter for model type {architecture!r}")
