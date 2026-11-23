@@ -18,7 +18,10 @@ class DenseOperatorTests(unittest.TestCase):
             actual = np.asarray(actual)
             expected = model(*inputs).numpy()
             self.assertEqual(actual.dtype, expected.dtype)
-            np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-5)
+            if expected.dtype.kind == "f":
+                np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-5)
+            else:
+                np.testing.assert_array_equal(actual, expected)
 
     def test_full_preserves_inferred_and_explicit_dtypes(self):
         class Fill(torch.nn.Module):
@@ -33,6 +36,16 @@ class DenseOperatorTests(unittest.TestCase):
         for fill, dtype in ((True, None), (2**45 + 1, None), (-float("inf"), None), (1, torch.float32)):
             with self.subTest(fill=fill, dtype=dtype):
                 self.assert_graph_matches(Fill(fill, dtype), ())
+
+    def test_division_broadcasts_and_promotes_integral_inputs(self):
+        class Divide(torch.nn.Module):
+            def forward(self, x, y):
+                return (x / y) / 2
+
+        x = torch.tensor([[-5], [0], [7]], dtype=torch.int64)
+        y = torch.tensor([2, -3, 0], dtype=torch.int32)
+        self.assert_graph_matches(Divide(), (x, y))
+        self.assert_graph_matches(Divide(), (x.float(), y))
 
     def test_layer_norm_supports_last_axis_and_multiple_axes(self):
         class Normalize(torch.nn.Module):
