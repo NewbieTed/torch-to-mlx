@@ -72,6 +72,13 @@ class DenseOperatorTests(unittest.TestCase):
 
         self.assert_graph_matches(Lift(), (torch.arange(5, dtype=torch.float32),))
 
+    def test_exported_tensor_literal_keeps_its_detached_value(self):
+        class AddLiteral(torch.nn.Module):
+            def forward(self, x):
+                return x + torch.tensor([1.25, -2.0, 3.5])
+
+        self.assert_graph_matches(AddLiteral(), (torch.tensor([0.5, 2.0, -0.25]),))
+
     def test_layer_norm_supports_last_axis_and_multiple_axes(self):
         class Normalize(torch.nn.Module):
             def __init__(self, norm):

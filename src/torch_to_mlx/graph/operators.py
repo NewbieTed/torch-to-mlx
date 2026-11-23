@@ -273,6 +273,7 @@ LOWERINGS = {
     "aten.chunk.default": _chunk,  # Derive PyTorch's chunk width before splitting.
     "aten.contiguous.default": lambda x, *, memory_format=None: x,  # Keep the logical values for MLX.
     "aten.cos.default": mx.cos,  # Compute the cosine component of rotary angles.
+    "aten.detach_.default": lambda x: x,  # Detaching changes only autograd metadata during inference.
     "aten.div.Scalar": mx.divide,  # Apply true division with a scalar denominator.
     "aten.div.Tensor": mx.divide,  # Apply broadcasted true division, including integral inputs.
     "aten.dropout.default": _dropout,  # Drop the operation only in evaluation mode.
