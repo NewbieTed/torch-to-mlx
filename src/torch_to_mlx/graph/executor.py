@@ -18,7 +18,7 @@ class MlxForward:
 
     def __init__(
         self, program, *, optimize_attention=True, optimize_transformer=True, prefix_index_input=None,
-        optimize_bias=True,
+        optimize_bias=True, shared_parameters=None,
     ):
         signature = program.graph_signature
         if program.range_constraints:
@@ -77,10 +77,16 @@ class MlxForward:
                 raise UnsupportedGraphError(f"unsupported input kind {spec.kind} at {node.name}")
             if tensor.device.type != "cpu" or tensor.layout != torch.strided or tensor.dtype not in DTYPES:
                 raise UnsupportedGraphError(f"unsupported tensor for {spec.target}: {tensor.device}, {tensor.dtype}")
-            # Tied parameters can appear under several names in the graph signature.
-            if id(tensor) not in converted:
-                converted[id(tensor)] = mx.array(tensor.detach().numpy())
-            self.bound[node] = converted[id(tensor)]
+            # Tied parameters can appear under several names and in multiple
+            # captures of the same model. Buffers stay local to each graph.
+            arrays = (
+                shared_parameters
+                if spec.kind == InputKind.PARAMETER and shared_parameters is not None
+                else converted
+            )
+            if tensor not in arrays:
+                arrays[tensor] = mx.array(tensor.detach().numpy())
+            self.bound[node] = arrays[tensor]
 
         prefix = self.inputs[prefix_index_input][0] if prefix_index_input is not None else None
         self.prefix_selects = {

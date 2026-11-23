@@ -1,4 +1,4 @@
-"""Build self-contained MLX files from an autoregressive decoder adapter."""
+"""Build a self-contained MLX archive from an autoregressive decoder adapter."""
 
 import json
 from pathlib import Path
@@ -29,6 +29,7 @@ def build_artifact(
         "model": model_id,
         "revision": revision,
         "prompt_length": prompt_length, "capacity": capacity, "dtype": "float32",
+        "graph_archive": "model.mlxfn",
     }
     prompt = [0] * prompt_length
     with TemporaryDirectory(dir=output.parent) as tmp, mx.stream(mx.gpu):
@@ -43,21 +44,18 @@ def build_artifact(
         )
         manifest["implicit_causal_prefill"] = decoder.implicit_causal_prefill
         manifest["bias_fusion"] = decoder.optimize_bias
-        inputs = prefill_inputs(prompt, implicit_causal=decoder.implicit_causal_prefill)
-        prefill = decoder.export_prefill(inputs)
+        prompt_inputs = prefill_inputs(prompt, implicit_causal=decoder.implicit_causal_prefill)
+        prefill = decoder.export_prefill(prompt_inputs)
         manifest["prefill_fused_attention_sites"] = prefill.fused_attention_count
         manifest["prefill_causal_attention_sites"] = prefill.causal_attention_count
         manifest["prefill_transformer_fusions"] = prefill.transformer_fusion_counts
-        mx.export_function(
-            str(directory / "prefill.mlxfn"), prefill, *map(mx.array, inputs)
-        )
         # Get the cache shapes via the actual prefill graph.
         runtime = MlxDecoder(
             capacity, prefill_graph=prefill, implicit_causal_prefill=decoder.implicit_causal_prefill,
         )
         runtime.prefill(prompt)
         decoder.cache = runtime.cache
-        del runtime, prefill
+        del runtime
         inputs = decode_inputs(0, prompt_length, capacity, active_prefix=active_prefix)
         decode = decoder.export_decode(inputs, active_prefix=active_prefix)
         if active_prefix and (
@@ -67,19 +65,26 @@ def build_artifact(
             raise RuntimeError("active-prefix export requires fused attention and KV slices in every layer")
         manifest["decode_fused_attention_sites"] = decode.fused_attention_count
         manifest["decode_transformer_fusions"] = decode.transformer_fusion_counts
-        path = str(directory / "decode.mlxfn")
+        def graph(*inputs):
+            # Decode also receives the previous KV tensors, so its signature
+            # is distinct from prefill even when the prompt is one token.
+            if len(inputs) == len(prompt_inputs):
+                return prefill(*inputs)
+            return decode(*inputs)
+
         if active_prefix:
             first = prompt_length
             end = min(capacity, first + prefix_decode_steps)
             manifest["prefix_position_range"] = [first, end]
-            # Fixed traces retain fused Metal kernels. One exporter shares the
-            # captured weights across all prefix lengths.
-            with mx.exporter(path, decode) as exporter:
+        # One export session preserves the shared parameter arrays across all traces.
+        with mx.exporter(str(directory / manifest["graph_archive"]), graph) as exporter:
+            exporter(*map(mx.array, prompt_inputs))
+            if active_prefix:
                 for position in range(first, end):
                     inputs = decode_inputs(0, position, capacity, active_prefix=True)
                     exporter(*map(mx.array, inputs), *decoder.cache)
-        else:
-            mx.export_function(path, decode, *map(mx.array, inputs), *decoder.cache)
+            else:
+                exporter(*map(mx.array, inputs), *decoder.cache)
         manifest["build_seconds"] = perf_counter() - start
         (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         directory.rename(output)

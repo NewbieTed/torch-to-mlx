@@ -23,6 +23,7 @@ class CachedDecoder(MlxDecoder):
         self.optimize_attention = optimize_attention
         self.optimize_transformer = optimize_transformer
         self.optimize_bias = optimize_bias
+        self.shared_parameters = {}
 
     def export_prefill(self, inputs):
         wrapper = None
@@ -47,6 +48,7 @@ class CachedDecoder(MlxDecoder):
             optimize_transformer=self.optimize_transformer,
             prefix_index_input=prefix_index_input,
             optimize_bias=self.optimize_bias,
+            shared_parameters=self.shared_parameters,
         )
 
     def prefill(self, prompt):

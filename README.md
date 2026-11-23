@@ -11,6 +11,9 @@ attention, RMSNorm, rotary application, and SwiGLU patterns and lowers biased
 projections with `addmm`. The saved graphs have been checked against PyTorch.
 Active-prefix decoding is available as an export option.
 
+New artifacts save prefill and decode traces in one MLX archive with shared
+model weights. The runtime also accepts older two-file artifacts.
+
 ## Quick start
 
 Use Python 3.12 on an Apple silicon Mac with a macOS version supported by MLX.

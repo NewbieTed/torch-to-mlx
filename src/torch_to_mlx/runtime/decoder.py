@@ -70,10 +70,14 @@ class MlxDecoder:
 def load_decoder(directory, *, sync_decode=False):
     directory = Path(directory)
     metadata = json.loads((directory / "manifest.json").read_text())
+    if "graph_archive" in metadata:
+        prefill = decode = mx.import_function(str(directory / metadata["graph_archive"]))
+    else:
+        prefill = mx.import_function(str(directory / "prefill.mlxfn"))
+        decode = mx.import_function(str(directory / "decode.mlxfn"))
     decoder = MlxDecoder(
         metadata["capacity"],
-        mx.import_function(str(directory / "prefill.mlxfn")),
-        mx.import_function(str(directory / "decode.mlxfn")),
+        prefill, decode,
         sync_decode=sync_decode,
         prefix_position_range=metadata.get("prefix_position_range"),
         implicit_causal_prefill=metadata.get("implicit_causal_prefill", False),
