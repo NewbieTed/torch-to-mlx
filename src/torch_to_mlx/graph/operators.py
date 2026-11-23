@@ -197,6 +197,22 @@ def _mean(x, dim, keepdim=False, *, dtype=None):
     return mx.mean(_cast(x, dtype), axis=tuple(dim) if dim else None, keepdims=keepdim)  # Cast before reducing.
 
 
+def _diff(x, n=1, dim=-1, prepend=None, append=None):
+    if n == 0:
+        return x  # PyTorch ignores the optional endpoints for zero differences.
+    if prepend is not None or append is not None:
+        parts = (part for part in (prepend, x, append) if part is not None)
+        x = mx.concatenate(tuple(parts), axis=dim)  # Include endpoints before taking differences.
+    return mx.diff(x, n=n, axis=dim)
+
+
+def _cumsum(x, dim, *, dtype=None):
+    if dtype is None and x.dtype in (mx.bool_, mx.int32, mx.int64):
+        dtype = torch.int64  # PyTorch accumulates integer and boolean inputs in int64 by default.
+    x = _cast(x, dtype)
+    return x if x.ndim == 0 else mx.cumsum(x, axis=dim)  # A scalar already equals its cumulative sum.
+
+
 def _softmax(x, dim, dtype=None):
     return mx.softmax(_cast(x, dtype), axis=dim, precise=True)  # Keep the requested softmax precision.
 
@@ -281,7 +297,9 @@ LOWERINGS = {
     "aten.chunk.default": _chunk,  # Derive PyTorch's chunk width before splitting.
     "aten.contiguous.default": lambda x, *, memory_format=None: x,  # Keep the logical values for MLX.
     "aten.cos.default": mx.cos,  # Compute the cosine component of rotary angles.
+    "aten.cumsum.default": _cumsum,  # Accumulate sequence boundaries in the source dtype.
     "aten.detach_.default": lambda x: x,  # Detaching changes only autograd metadata during inference.
+    "aten.diff.default": _diff,  # Take adjacent differences with optional endpoints.
     "aten.div.Scalar": mx.divide,  # Apply true division with a scalar denominator.
     "aten.div.Tensor": mx.divide,  # Apply broadcasted true division, including integral inputs.
     "aten.dropout.default": _dropout,  # Drop the operation only in evaluation mode.

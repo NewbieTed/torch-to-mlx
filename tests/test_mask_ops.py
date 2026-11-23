@@ -33,3 +33,23 @@ class MaskOperatorTests(unittest.TestCase):
         key = torch.tensor([0, 2**30, 2], dtype=torch.int32)
         groups = torch.tensor([[0], [1], [1]])
         self.assert_graph_matches(Mask(), query, key, groups)
+
+    def test_diff_and_cumsum_track_packed_sequence_boundaries(self):
+        class Boundaries(torch.nn.Module):
+            def forward(self, positions, first, last):
+                gaps = torch.diff(positions, dim=-1, prepend=first)
+                labels = torch.cumsum(gaps != 1, dim=-1)
+                deltas = torch.diff(positions, n=2, dim=-1, prepend=first, append=last)
+                return labels, deltas, torch.cumsum(positions, dim=0, dtype=torch.float32)
+
+        positions = torch.tensor([[0, 1, 2, 0, 1], [0, 1, 0, 1, 2]], dtype=torch.int32)
+        first = torch.full((2, 1), -1, dtype=torch.int32)
+        last = torch.full((2, 1), 3, dtype=torch.int32)
+        self.assert_graph_matches(Boundaries(), positions, first, last)
+
+    def test_cumsum_accepts_scalar_input(self):
+        class ScalarSum(torch.nn.Module):
+            def forward(self, x):
+                return (torch.cumsum(x, dim=-1),)
+
+        self.assert_graph_matches(ScalarSum(), torch.tensor(True))
