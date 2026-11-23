@@ -109,6 +109,56 @@ def _softmax(x, dim, dtype=None):
     return mx.softmax(_cast(x, dtype), axis=dim, precise=True)  # Keep the requested softmax precision.
 
 
+def _sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, *,
+          scale=None, enable_gqa=False):
+    """Lower PyTorch inference SDPA, including its upper-left causal convention."""
+    if dropout_p != 0:
+        raise UnsupportedGraphError("SDPA with dropout is unsupported")
+    if is_causal and attn_mask is not None:
+        raise UnsupportedGraphError("SDPA with both an explicit mask and is_causal is unsupported")
+    scale = query.shape[-1] ** -0.5 if scale is None else scale
+    queries, keys = query.shape[-2], key.shape[-2]
+    fast = (
+        query.ndim == key.ndim == value.ndim == 4
+        and query.shape[0] == key.shape[0] == value.shape[0]
+        and key.shape == value.shape
+        and (attn_mask is None or attn_mask.ndim <= 4)
+        and (query.shape[1] == key.shape[1] or key.shape[1] == 1 or enable_gqa)
+    )
+    if enable_gqa and (
+        min(query.ndim, key.ndim, value.ndim) < 3
+        or not key.shape[-3] or key.shape[-3] != value.shape[-3]
+        or query.shape[-3] % key.shape[-3]
+    ):
+        raise UnsupportedGraphError("SDPA requires compatible grouped-query head counts")
+
+    mask = attn_mask
+    if is_causal:
+        if fast and queries == keys:
+            mask = "causal"  # MLX's lower-right and PyTorch's upper-left masks agree for square scores.
+        else:
+            mask = mx.arange(queries)[:, None] >= mx.arange(keys)[None, :]
+
+    if fast:
+        result = mx.fast.scaled_dot_product_attention(query, key, value, scale=scale, mask=mask)
+        if isinstance(mask, mx.array):
+            excluded = ~mask if mask.dtype == mx.bool_ else mask == -mx.inf
+            result = mx.where(mx.all(excluded, axis=-1, keepdims=True), 0, result)
+        return result
+
+    # Use ordinary broadcasting for other batch layouts and value widths.
+    if enable_gqa:
+        group = query.shape[-3] // key.shape[-3]
+        key = mx.repeat(key, group, axis=-3)
+        value = mx.repeat(value, group, axis=-3)
+    scores = mx.matmul(query, mx.swapaxes(key, -1, -2)) * scale
+    if mask is not None:
+        scores = mx.where(mask, scores, -mx.inf) if mask.dtype == mx.bool_ else scores + mask
+    probs = mx.softmax(scores, axis=-1, precise=True)
+    probs = mx.where(mx.all(scores == -mx.inf, axis=-1, keepdims=True), 0, probs)
+    return mx.matmul(probs, value)
+
+
 def _index_copy(x, dim, index, source):
     # MLX's scatter expects one destination index per source element.
     shape = [1] * x.ndim
@@ -148,6 +198,7 @@ LOWERINGS = {
     "aten.pow.Tensor_Scalar": pow,  # Apply the scalar exponent to each element.
     "aten.reshape.default": mx.reshape,  # Reshape by logical dimensions.
     "aten.rsqrt.default": mx.rsqrt,  # Keep the reciprocal square root as one operation.
+    "aten.scaled_dot_product_attention.default": _sdpa,  # Keep direct attention on the MLX fast path when possible.
     "aten.silu.default": lambda x: x * mx.sigmoid(x),  # SiLU fallback when SwiGLU fusion cannot match.
     "aten.sin.default": mx.sin,  # Compute the sine component of rotary angles.
     "aten.slice.Tensor": _slice,  # Clamp PyTorch's open-ended bounds to the tensor size.

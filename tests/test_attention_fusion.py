@@ -78,3 +78,39 @@ class AttentionFusionTests(unittest.TestCase):
                 np.testing.assert_allclose(np.asarray(actual), model(*args).numpy(), atol=1e-5, rtol=1e-4)
         runtime = MlxForward(torch.export.export(Attention(-1), (*args, causal)))
         self.assertEqual(runtime.causal_attention_count, 0)
+
+
+class DirectAttentionTests(unittest.TestCase):
+    def test_sdpa_matches_pytorch_across_masks_and_head_layouts(self):
+        class DirectAttention(torch.nn.Module):
+            def __init__(self, causal, grouped):
+                super().__init__()
+                self.causal = causal
+                self.grouped = grouped
+
+            def forward(self, q, k, v, mask=None):
+                return torch.nn.functional.scaled_dot_product_attention(
+                    q, k, v, mask, is_causal=self.causal, scale=0.2, enable_gqa=self.grouped,
+                )
+
+        generator = torch.Generator().manual_seed(43)
+        bool_mask = torch.ones((3, 5), dtype=torch.bool)
+        bool_mask[1] = False
+        additive = torch.zeros(3, 5).masked_fill(~bool_mask, -torch.inf)
+        cases = [
+            ((1, 4, 3, 64), (1, 4, 3, 64), 64, None, True, False),
+            ((1, 4, 3, 64), (1, 2, 5, 64), 64, None, True, True),
+            ((1, 4, 3, 64), (1, 4, 5, 64), 64, bool_mask, False, False),
+            ((1, 4, 3, 64), (1, 4, 5, 64), 64, additive, False, False),
+            ((4, 3, 64), (4, 5, 64), 16, additive, False, False),
+        ]
+        for q_shape, k_shape, v_width, mask, causal, grouped in cases:
+            with self.subTest(q=q_shape, k=k_shape, v_width=v_width, causal=causal, grouped=grouped):
+                q = torch.randn(q_shape, generator=generator)
+                k = torch.randn(k_shape, generator=generator)
+                v = torch.randn((*k_shape[:-1], v_width), generator=generator)
+                args = (q, k, v) if mask is None else (q, k, v, mask)
+                model = DirectAttention(causal, grouped)
+                executor = MlxForward(torch.export.export(model, args, strict=True))
+                (actual,) = executor(*(mx.array(value.numpy()) for value in args))
+                np.testing.assert_allclose(np.asarray(actual), model(*args).numpy(), atol=1e-5, rtol=1e-4)
