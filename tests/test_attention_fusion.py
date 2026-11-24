@@ -27,6 +27,46 @@ class Attention(torch.nn.Module):
 
 
 class AttentionFusionTests(unittest.TestCase):
+    def test_constant_score_scaling_variants_and_unsafe_boundaries(self):
+        class ScaledAttention(torch.nn.Module):
+            def __init__(self, variant):
+                super().__init__()
+                self.variant = variant
+
+            def forward(self, q, k, v, mask, divisor):
+                scores = q @ k.transpose(-1, -2)
+                if self.variant == "tensor_division":
+                    scores = scores / torch.full([], 8.0)
+                elif self.variant == "division_chain":
+                    scores = scores / torch.full([], 8.0) / 2.0
+                elif self.variant == "commuted_multiply":
+                    scores = 0.125 * scores
+                elif self.variant == "runtime_division":
+                    scores = scores / divisor
+                elif self.variant == "soft_cap":
+                    scores = (scores / 8.0).tanh() * 8.0
+                return torch.softmax(scores + mask, dim=-1) @ v
+
+        generator = torch.Generator().manual_seed(53)
+        q = torch.randn(1, 2, 3, 64, generator=generator)
+        k = torch.randn(1, 2, 5, 64, generator=generator)
+        v = torch.randn(k.shape, generator=generator)
+        mask = torch.zeros(1, 1, 3, 5)
+        mask[..., -1] = -torch.inf
+        for variant, count in (("tensor_division", 1), ("division_chain", 1),
+                               ("commuted_multiply", 1), ("runtime_division", 0), ("soft_cap", 0)):
+            with self.subTest(variant=variant):
+                model = ScaledAttention(variant)
+                executor = MlxForward(torch.export.export(model, (q, k, v, mask, torch.tensor(8.0))))
+                self.assertEqual(executor.fused_attention_count, count)
+                # Change runtime values after capture to catch accidental constant folding.
+                for divisor in (8.0, 4.0):
+                    inputs = (q, k, v, mask, torch.tensor(divisor))
+                    (actual,) = executor(*(mx.array(value.numpy()) for value in inputs))
+                    np.testing.assert_allclose(
+                        np.asarray(actual), model(*inputs).numpy(), atol=1e-5, rtol=1e-4,
+                    )
+
     def compare(self, kv_heads, softmax_axis, expected_sites):
         generator = torch.Generator().manual_seed(17)
         q = torch.randn(1, 6, 3, 64, generator=generator)

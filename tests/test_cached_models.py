@@ -66,6 +66,8 @@ class CachedModelTests(unittest.TestCase):
                 with self.subTest(model=model.config.model_type):
                     decoder = CachedDecoder(model, capacity=12)
                     self.check_generation(model, decoder, [17, 42, 7, 239, 4])
+                    expected_sites = 2 if model.config.model_type == "gpt2" else 0
+                    self.assertEqual(decoder.decode_graph.fused_attention_count, expected_sites)
 
     def test_shared_archive_reloads_and_generates_with_new_prompt_values(self):
         with TemporaryDirectory() as root, torch.no_grad(), mx.stream(mx.gpu):
@@ -82,4 +84,7 @@ class CachedModelTests(unittest.TestCase):
                         self.assertIs(decoder.prefill_graph, decoder.decode_graph)
                         self.assertEqual(len(list(path.glob("*.mlxfn"))), 1)
                         self.assertEqual(metadata["implicit_causal_prefill"], implicit_causal)
+                        expected_sites = 2 if model.config.model_type == "gpt2" else 0
+                        self.assertEqual(metadata["prefill_fused_attention_sites"], expected_sites)
+                        self.assertEqual(metadata["decode_fused_attention_sites"], expected_sites)
                         self.check_generation(model, decoder, [42])

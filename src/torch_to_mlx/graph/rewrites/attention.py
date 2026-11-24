@@ -43,7 +43,45 @@ def _kv_source(node):
     return source, (node, expand, unsqueeze)  # Give grouped attention the original KV heads.
 
 
-def _match(node):
+def _constant_scale(value, buffers):
+    """Read a positive scalar only when its value is fixed by the capture."""
+    if type(value) in (float, int):
+        return float(value)
+    if tensor_shape(value) != ():
+        return None
+    if value.name in buffers:
+        return float(buffers[value.name].item())
+    if (
+        str(value.target) == "aten.full.default" and len(value.args) == 2
+        and value.args[0] == [] and type(value.args[1]) in (float, int)
+    ):
+        # Scalar tensors retain FP32 rounding before their reciprocal is used as the scale.
+        return float(torch.tensor(value.args[1], dtype=torch.float32).item())
+    return None
+
+
+def _score_scale(node, buffers):
+    """Fold constant multiplication and division chains ahead of the score matmul."""
+    scale, matched = 1.0, []
+    while op(node, "mul.Tensor", 2) or op(node, "div.Tensor", 2) or op(node, "div.Scalar", 2):
+        scores, factor = node.args
+        constant = _constant_scale(factor, buffers)
+        if constant is None and op(node, "mul.Tensor", 2):
+            scores, factor = factor, scores
+            constant = _constant_scale(factor, buffers)
+        if constant is None or not isfinite(constant) or constant <= 0:
+            return None
+        scale *= constant if op(node, "mul.Tensor", 2) else 1.0 / constant
+        matched.append(node)
+        if hasattr(factor, "meta"):
+            matched.append(factor)
+        node = scores
+    if not isfinite(scale) or scale <= 0 or not op(node, "matmul.default", 2):
+        return None
+    return node, scale, matched
+
+
+def _match(node, buffers):
     """Match backward from the value matmul to the query-key score calculation."""
     if not op(node, "matmul.default", 2):
         return None
@@ -66,13 +104,10 @@ def _match(node):
     if op(scaled, "add.Tensor", 2):
         matched.append(scaled)
         scaled, mask = scaled.args
-    if not op(scaled, "mul.Tensor", 2):
+    score_match = _score_scale(scaled, buffers)
+    if score_match is None:
         return None
-    scores, scale = scaled.args
-    if type(scale) not in (float, int) or not isfinite(scale) or scale <= 0:
-        return None
-    if not op(scores, "matmul.default", 2):
-        return None
+    scores, scale, scale_chain = score_match
     query, transposed = scores.args
     if not op(transposed, "transpose.int", 3) or {
         dim % 4 for dim in transposed.args[1:] if type(dim) is int and -4 <= dim < 4
@@ -100,7 +135,7 @@ def _match(node):
             part not in (1, dest) for part, dest in zip(reversed(mask_shape), reversed(score_shape))
         ):
             return None
-    matched.extend((scaled, scores, transposed, *key_chain, *value_chain))
+    matched.extend((*scale_chain, scores, transposed, *key_chain, *value_chain))
     return (query, key, value, float(scale), mask), matched
 
 
@@ -110,7 +145,7 @@ def fuse_attention(graph, constant_buffers=None):
     causal = {}
 
     def match_causal(node):
-        matched = _match(node)
+        matched = _match(node, buffers)
         if matched is None:
             return None
         (query, key, value, scale, mask), removed = matched
