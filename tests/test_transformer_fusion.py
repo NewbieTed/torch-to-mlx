@@ -44,7 +44,7 @@ class TransformerFusionTests(unittest.TestCase):
         program = torch.export.export(model, args)
         executor = MlxForward(program)
         self.assertEqual(executor.transformer_fusion_counts, {
-            "rms_norm": 1, "rotary_half": 1, "swiglu": 1,
+            "rms_norm": 1, "rotary_half": 1, "swiglu": 1, "softcap_mask": 0,
         })
         arrays = tuple(mx.array(value.numpy()) for value in args)
         with TemporaryDirectory() as directory, mx.stream(mx.gpu):
@@ -60,6 +60,6 @@ class TransformerFusionTests(unittest.TestCase):
         args = example()
         executor = MlxForward(torch.export.export(model, args))
         self.assertEqual(executor.transformer_fusion_counts, {
-            "rms_norm": 0, "rotary_half": 0, "swiglu": 1,
+            "rms_norm": 0, "rotary_half": 0, "swiglu": 1, "softcap_mask": 0,
         })
         self.assert_matches(executor(*(mx.array(value.numpy()) for value in args)), model(*args))

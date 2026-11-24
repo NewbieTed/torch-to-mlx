@@ -7,6 +7,7 @@ import mlx.core as mx
 import torch
 
 from .patterns import op, rewrite_graph, tensor_shape
+from .softcap import match_softcap_mask, softcap_mask
 
 
 def rms_norm(x, weight, eps):
@@ -164,7 +165,10 @@ def _rotary_half(node):
     return (x, cosines, sines), (direct, rotation, cat, negated, first, second)  # Reuse the supplied angles.
 
 
-TRANSFORMER_RULES = ((_rms_norm, rms_norm), (_rotary_half, rotary_half), (_swiglu, swiglu))
+TRANSFORMER_RULES = (
+    (_rms_norm, rms_norm), (_rotary_half, rotary_half), (_swiglu, swiglu),
+    (match_softcap_mask, softcap_mask),
+)
 
 
 def fuse_transformer_ops(graph):

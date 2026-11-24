@@ -9,6 +9,8 @@ Qwen2.5-0.5B-Instruct. It captures prefill and decode, supports greedy generatio
 with a KV cache, and saves reloadable MLX artifacts. The graph optimizer detects
 attention, RMSNorm, rotary application, and SwiGLU patterns and lowers biased
 projections with `addmm`. The saved graphs have been checked against PyTorch.
+Soft capping followed by an additive mask is fused into a custom Metal kernel
+when the graph has matching positive constant cap values and FP32 tensor shapes.
 Active-prefix decoding is available as an export option.
 
 New artifacts save prefill and decode traces in one MLX archive with shared

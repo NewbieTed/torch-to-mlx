@@ -68,6 +68,10 @@ class CachedModelTests(unittest.TestCase):
                     self.check_generation(model, decoder, [17, 42, 7, 239, 4])
                     expected_sites = 2 if model.config.model_type == "gpt2" else 0
                     self.assertEqual(decoder.decode_graph.fused_attention_count, expected_sites)
+                    expected_softcaps = 2 if model.config.model_type == "gemma2" else 0
+                    self.assertEqual(
+                        decoder.decode_graph.transformer_fusion_counts["softcap_mask"], expected_softcaps,
+                    )
 
     def test_shared_archive_reloads_and_generates_with_new_prompt_values(self):
         with TemporaryDirectory() as root, torch.no_grad(), mx.stream(mx.gpu):
@@ -87,4 +91,12 @@ class CachedModelTests(unittest.TestCase):
                         expected_sites = 2 if model.config.model_type == "gpt2" else 0
                         self.assertEqual(metadata["prefill_fused_attention_sites"], expected_sites)
                         self.assertEqual(metadata["decode_fused_attention_sites"], expected_sites)
+                        expected_softcaps = 2 if model.config.model_type == "gemma2" else 0
+                        for stage in ("prefill", "decode"):
+                            self.assertEqual(
+                                metadata[f"{stage}_transformer_fusions"]["softcap_mask"], expected_softcaps,
+                            )
+                        softcap_sites = 2 if model.config.model_type == "gemma2" else 0
+                        self.assertEqual(metadata["prefill_transformer_fusions"]["softcap_mask"], softcap_sites)
+                        self.assertEqual(metadata["decode_transformer_fusions"]["softcap_mask"], softcap_sites)
                         self.check_generation(model, decoder, [42])
