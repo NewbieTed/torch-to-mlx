@@ -1,9 +1,57 @@
 """Shared FX pattern matching and graph replacement helpers."""
 
 from copy import deepcopy
+from dataclasses import dataclass
+from typing import Callable
 
 import torch
 from torch.fx import Node
+
+
+@dataclass(frozen=True)
+class Capture:
+    """Bind a value once, with an optional semantic constraint."""
+
+    name: str
+    predicate: Callable | None = None
+
+
+@dataclass(frozen=True)
+class Call:
+    """Describe an exact canonical operator with optional commutative operands."""
+
+    target: str
+    arguments: tuple
+    commutative: bool = False
+
+    def match(self, node):
+        return _match_pattern(self, node, {})
+
+
+def _match_pattern(pattern, value, bindings):
+    if isinstance(pattern, Capture):
+        if pattern.name in bindings:
+            return (bindings, ()) if bindings[pattern.name] is value else None
+        if pattern.predicate is not None and not pattern.predicate(value):
+            return None
+        return ({**bindings, pattern.name: value}, ())
+    if not isinstance(pattern, Call):
+        return (bindings, ()) if type(value) is type(pattern) and value == pattern else None
+    if not op(value, pattern.target, len(pattern.arguments)):
+        return None
+    choices = (value.args, value.args[::-1]) if pattern.commutative else (value.args,)
+    for arguments in choices:
+        # Each operand order gets independent captures so failed attempts cannot leak bindings.
+        current, matched = dict(bindings), (value,)
+        for child, argument in zip(pattern.arguments, arguments, strict=True):
+            result = _match_pattern(child, argument, current)
+            if result is None:
+                break
+            current, nodes = result
+            matched += nodes
+        else:
+            return current, matched
+    return None
 
 
 def op(node, target, *arities):

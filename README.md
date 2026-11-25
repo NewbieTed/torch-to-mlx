@@ -13,6 +13,11 @@ Soft capping followed by an additive mask is fused into a custom Metal kernel
 when the graph has matching positive constant cap values and FP32 tensor shapes.
 Active-prefix decoding is available as an export option.
 
+Before fusion, a shared canonicalization pass normalizes FP32 square expressions,
+operator arguments, reduction axes, and identity casts. RMSNorm uses a declarative
+pattern with shared operand-order matching and repeated-input checks, then selects
+the existing MLX fast implementation when its shape and dtype requirements hold.
+
 New artifacts save prefill and decode traces in one MLX archive with shared
 model weights. The runtime also accepts older two-file artifacts.
 

@@ -6,7 +6,7 @@ from math import isfinite
 import mlx.core as mx
 import torch
 
-from .patterns import op, rewrite_graph, tensor_shape
+from .patterns import Call, Capture, op, rewrite_graph, tensor_shape
 from .softcap import match_softcap_mask, softcap_mask
 
 
@@ -72,43 +72,39 @@ def rotary_half(x, cosines, sines):
     return out
 
 
-def _identity_cast(node):
-    return (
-        op(node, "to.dtype", 2) and node.args[1] == torch.float32
-        and tensor_shape(node.args[0]) is not None
-    )
+# Describe the mathematical structure once. Operand-order handling and repeated
+# captures are shared by every declarative pattern.
+_RMS_INPUT = Capture("x", lambda value: tensor_shape(value) is not None)
+_RMS_PATTERN = Call("mul.Tensor", (
+    Call("mul.Tensor", (
+        _RMS_INPUT,
+        Call("rsqrt.default", (
+            Call("add.Tensor", (
+                Call("mean.dim", (
+                    Call("pow.Tensor_Scalar", (_RMS_INPUT, 2)),
+                    Capture("axes"), True,
+                )),
+                Capture("epsilon", lambda value: type(value) in (int, float) and isfinite(value) and value > 0),
+            ), commutative=True),
+        )),
+    ), commutative=True),
+    Capture("weight", lambda value: tensor_shape(value) is not None),
+), commutative=True)
 
 
 def _rms_norm(node):
-    """Match a last-axis RMS reduction with a per-feature learned scale."""
-    if not op(node, "mul.Tensor", 2):
+    """Recognize RMSNorm and check the requirements of the MLX fast replacement."""
+    match = _RMS_PATTERN.match(node)
+    if match is None:
         return None
-    for norm, weight in (node.args, node.args[::-1]):
-        cast = (norm,) if _identity_cast(norm) else ()
-        if cast:
-            norm = norm.args[0]
-        if not op(norm, "mul.Tensor", 2):
-            continue
-        x, reciprocal = norm.args
-        if not op(reciprocal, "rsqrt.default", 1):
-            continue
-        offset = reciprocal.args[0]
-        if not op(offset, "add.Tensor", 2):
-            continue
-        mean, eps = offset.args
-        if type(eps) not in (int, float) or not isfinite(eps) or eps <= 0:
-            continue
-        if not op(mean, "mean.dim", 3):
-            continue
-        squared, axes, keepdim = mean.args
-        if not op(squared, "pow.Tensor_Scalar", 2) or squared.args != (x, 2):
-            continue
-        shape = tensor_shape(x)
-        if (
-            shape and isinstance(axes, (list, tuple)) and tuple(axes) in ((-1,), (len(shape) - 1,))
-            and keepdim is True and tensor_shape(weight) == (shape[-1],) and tensor_shape(node) == shape
-        ):
-            return (x, weight, float(eps)), (*cast, norm, reciprocal, offset, mean, squared)  # Fuse the RMS block.
+    values, matched = match
+    x, weight, axes = values["x"], values["weight"], values["axes"]
+    shape = tensor_shape(x)
+    if (
+        isinstance(axes, (list, tuple)) and tuple(axes) == (len(shape) - 1,)
+        and tensor_shape(weight) == (shape[-1],) and tensor_shape(node) == shape
+    ):
+        return (x, weight, float(values["epsilon"])), matched[1:]  # Select the registered MLX RMSNorm implementation.
     return None
 
 

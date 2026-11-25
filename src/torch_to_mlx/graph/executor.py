@@ -7,6 +7,7 @@ import torch
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.fx import map_arg
 
+from .canonicalize import canonicalize
 from .operators import DTYPES, UnsupportedGraphError, _linear, _linear_unfused, _lowering, _prefix_select
 from .rewrites.attention import fuse_attention, fused_attention
 from .rewrites.transformer import fuse_transformer_ops
@@ -30,7 +31,7 @@ class MlxForward:
         if any(spec.kind != OutputKind.USER_OUTPUT for spec in signature.output_specs):
             raise UnsupportedGraphError("only stateless user outputs are supported")
 
-        graph = program.graph
+        graph = canonicalize(program.graph)  # Normalize equivalent representations before matching any fusion.
         self.fused_attention_count = 0
         if optimize_attention:
             buffers = {
