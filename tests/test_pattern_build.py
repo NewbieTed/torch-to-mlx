@@ -37,6 +37,7 @@ class PatternBuildTests(unittest.TestCase):
             with patch.object(builder, "capture", side_effect=AssertionError("unexpected trace")):
                 patterns = builder.build_patterns(root)
             self.assertIn("rms_norm", patterns)
+            self.assertEqual(set(patterns), {definition.name for definition in definitions()})
             self.assertEqual(before, {path.name: path.stat().st_mtime_ns for path in Path(root).iterdir()})
 
     def test_updates_rebuild_only_the_changed_pattern_and_its_dependents(self):
@@ -53,7 +54,7 @@ class PatternBuildTests(unittest.TestCase):
             self.assertNotEqual(before["patterns"]["dependent"], after["patterns"]["dependent"])
 
     def test_trace_configuration_and_global_dependencies_invalidate_patterns(self):
-        definition, = definitions()
+        definition = definitions()[0]
         with TemporaryDirectory() as root:
             builder.build_patterns(root, (definition,))
             before = self.manifest(root)

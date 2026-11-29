@@ -33,7 +33,7 @@ class MlxForward:
             raise UnsupportedGraphError("only stateless user outputs are supported")
 
         # Standalone callers run the same incremental preflight as a conversion session.
-        if optimize_transformer and patterns is None:
+        if (optimize_transformer or optimize_attention) and patterns is None:
             patterns = build_patterns()
         graph = canonicalize(program.graph)  # Normalize equivalent representations before matching any fusion.
         self.fused_attention_count = 0
@@ -45,7 +45,7 @@ class MlxForward:
                 for spec in signature.input_specs
                 if spec.kind in (InputKind.BUFFER, InputKind.CONSTANT_TENSOR)
             }
-            graph, self.fused_attention_count = fuse_attention(graph, buffers)  # Fuse proven attention patterns.
+            graph, self.fused_attention_count = fuse_attention(graph, patterns, buffers)  # Fuse proven attention patterns.
         self.causal_attention_count = sum(
             node.target is fused_attention and node.args[-1] == "causal" for node in graph.nodes
         )

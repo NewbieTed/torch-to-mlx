@@ -14,6 +14,9 @@ from .rewrites.utils import tensor_shape
 _NORMALIZED_OPS = {
     "aten.add.Tensor", "aten.mul.Tensor", "aten.pow.Tensor_Scalar",
     "aten.square.default", "aten.mean.dim", "aten.rsqrt.default", "aten.to.dtype",
+    "aten.div.Tensor", "aten.div.Scalar", "aten.softmax.int", "aten.dropout.default",
+    "aten.view.default",
+    "aten.slice.Tensor", "aten.expand.default",
 }
 
 
@@ -54,6 +57,17 @@ def canonicalize(graph):
             continue
         _arguments(node)
         target = str(node.target)
+        if target == "aten.div.Scalar":
+            node.target = torch.ops.aten.div.Tensor  # True scalar division uses the same broadcast semantics.
+        if target == "aten.view.default":
+            node.target = torch.ops.aten.reshape.default  # Stateless replay observes logical tensor values.
+        if target == "aten.dropout.default" and len(node.args) == 3 and node.args[2] is False:
+            node.replace_all_uses_with(node.args[0])  # Evaluation-mode dropout preserves every value.
+            graph.erase_node(node)
+            continue
+        if target == "aten.softmax.int" and len(node.args) == 3:
+            if node.args[2] == torch.float32 and tensor_shape(node.args[0]) is not None:
+                node.args = node.args[:2]  # Explicit FP32 softmax matches the implicit FP32 input dtype.
         if target == "aten.to.dtype" and not node.kwargs and node.args[1:] == (torch.float32,):
             if tensor_shape(node.args[0]) is not None and tensor_shape(node) is not None:
                 node.replace_all_uses_with(node.args[0])  # Eliminate a proven FP32 identity cast.

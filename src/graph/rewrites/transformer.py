@@ -4,10 +4,9 @@ from functools import cache, partial
 from math import isfinite
 
 import mlx.core as mx
-import torch
 
-from .utils import op, rewrite_graph, tensor_shape
-from .softcap import match_softcap_mask, softcap_mask
+from .utils import rewrite_graph, tensor_shape
+from .softcap import select_softcap_mask, softcap_mask
 
 
 def rms_norm(x, weight, eps):
@@ -88,69 +87,43 @@ def _rms_norm(node, *, pattern):
     return None
 
 
-def _swiglu(node):
-    if not op(node, "mul.Tensor", 2):
+def _swiglu(node, *, pattern):
+    match = pattern.match(node)
+    if match is None:
         return None
-    for activation, up in (node.args, node.args[::-1]):
-        if op(activation, "silu.default", 1):
-            gate = activation.args[0]
-            shape = tensor_shape(gate)
-            if shape and shape == tensor_shape(up) == tensor_shape(node):
-                return (gate, up), (activation,)  # Replace SiLU followed by the gate product.
+    values, matched = match
+    gate, up = values["gate"], values["up"]
+    shape = tensor_shape(gate)
+    if shape and shape == tensor_shape(up) == tensor_shape(node):
+        return (gate, up), matched[1:]  # Select the fused SiLU and gate multiplication kernel.
     return None
 
 
-def _half_slice(node, x, start, end):
-    return (
-        op(node, "slice.Tensor", 4, 5) and node.args[0] is x
-        and node.args[1] in (3, -1) and node.args[2] == start
-        and type(node.args[3]) is int and end(node.args[3])
-        and (len(node.args) == 4 or node.args[4] == 1)
-    )
-
-
-def _rotary_half(node):
-    """Match the exact half-rotation convention and shared per-token angle shapes."""
-    if not op(node, "add.Tensor", 2):
+def _rotary_half(node, *, pattern):
+    match = pattern.match(node)
+    if match is None:
         return None
-    direct, rotation = node.args
-    if not op(direct, "mul.Tensor", 2) or not op(rotation, "mul.Tensor", 2):
-        return None
-    x, cosines = direct.args
-    cat, sines = rotation.args
+    values, matched = match
+    x, cosines, sines = values["x"], values["cosines"], values["sines"]
     shape = tensor_shape(x)
     if not shape or len(shape) != 4 or shape[-1] % 2 or tensor_shape(node) != shape:
         return None
     batch, _, length, width = shape
-    half = width // 2
     if tensor_shape(cosines) != (batch, 1, length, width) or tensor_shape(sines) != tensor_shape(cosines):
         return None
-    if not op(cat, "cat.default", 2):
-        return None
-    halves, axis = cat.args
-    if axis not in (-1, 3) or not isinstance(halves, (list, tuple)) or len(halves) != 2:
-        return None
-    negated, first = halves
-    if not op(negated, "neg.default", 1):
-        return None
-    second = negated.args[0]
-    if not _half_slice(first, x, 0, lambda end: end == half):
-        return None
-    if not _half_slice(second, x, half, lambda end: end >= width):
-        return None
-    return (x, cosines, sines), (direct, rotation, cat, negated, first, second)  # Reuse the supplied angles.
+    return (x, cosines, sines), matched[1:]  # Select the half-rotation Metal kernel with supplied angles.
 
 
 TRANSFORMER_RULES = (
     (_rms_norm, rms_norm), (_rotary_half, rotary_half), (_swiglu, swiglu),
-    (match_softcap_mask, softcap_mask),
+    (select_softcap_mask, softcap_mask),
 )
 
 
 def fuse_transformer_ops(graph, patterns):
     # Patterns are a complete build snapshot prepared before graph optimization.
     rules = tuple(
-        (partial(matcher, pattern=patterns["rms_norm"]) if matcher is _rms_norm else matcher, implementation)
+        (partial(matcher, pattern=patterns[implementation.__name__]), implementation)
         for matcher, implementation in TRANSFORMER_RULES
     )
     return rewrite_graph(graph, rules)

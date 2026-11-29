@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import operator
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -10,7 +11,11 @@ import torch
 from torch.fx import Node
 
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+SHAPE_OPERATORS = {
+    "operator.floordiv": operator.floordiv, "operator.mul": operator.mul,
+    "operator.add": operator.add, "operator.sub": operator.sub,
+}
 
 
 def digest(value):
@@ -37,6 +42,11 @@ def encode_graph(graph, names):
             record["input"] = next(names)
         elif node.op == "call_function" and isinstance(node.target, torch._ops.OpOverload):
             record.update(target=str(node.target), args=_argument(node.args), kwargs=_argument_dict(node.kwargs))
+            if node.target is torch.ops.aten.sym_size.int:
+                record["expression"] = True
+        elif node.op == "call_function" and node.target in SHAPE_OPERATORS.values():
+            target = next(name for name, function in SHAPE_OPERATORS.items() if function is node.target)
+            record.update(target=target, args=_argument(node.args), kwargs={}, expression=True)
         elif node.op == "output":
             record["args"] = _argument(node.args)
         else:

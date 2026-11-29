@@ -70,8 +70,12 @@ selects the complete cache directory. The standalone command also accepts
 graph files are written atomically, and the manifest is published after every
 required graph is ready. A build failure stops conversion before optimization.
 
-RMSNorm is the first function-defined pattern. Attention, rotary, SwiGLU, and
-soft-cap rewrites retain their existing matchers during the incremental migration.
+RMSNorm, rotary application, SwiGLU, soft capping with masking, and decomposed
+attention use function-defined patterns. Attention composes cached graphs for
+masked or unmasked softmax, query-key multiplication, constant score scaling,
+and grouped KV-head expansion. Symbolic shape expressions keep rotary slices
+and KV reshapes independent of the example widths, lengths, and head counts.
+The build preflight prepares ten pattern graphs.
 
 ## Project layout
 
@@ -92,7 +96,9 @@ the public `torch_to_mlx` import name. Tests live at the root in
 
 The pattern package separates `definitions.py` for mathematical functions,
 `build.py` for dependency fingerprints and preflight, `storage.py` for atomic JSON
-cache files, and `matching.py` for graph matching. Shared FX utilities live in
+cache files, and `matching.py` for graph matching and shape-expression evaluation.
+`patterns/attention.py` composes the attention subpatterns. Replacement constraints
+and MLX implementations live in `graph/rewrites/`. Shared FX utilities live in
 `graph/rewrites/utils.py`; `graph/canonicalize.py` normalizes both traced patterns
 and model graphs.
 

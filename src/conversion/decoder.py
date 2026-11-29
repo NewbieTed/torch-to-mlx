@@ -28,7 +28,7 @@ class CachedDecoder(MlxDecoder):
         self.optimize_attention = optimize_attention
         self.optimize_transformer = optimize_transformer
         self.optimize_bias = optimize_bias
-        self.patterns = build_patterns() if optimize_transformer else {}
+        self.patterns = build_patterns() if optimize_transformer or optimize_attention else {}
         self.shared_parameters = {}  # Keep one MLX array per source parameter across captures.
 
     def export_prefill(self, inputs):

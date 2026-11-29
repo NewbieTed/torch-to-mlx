@@ -6,15 +6,6 @@ import torch
 from torch.fx import Node
 
 
-def op(node, target, *arities):
-    """Match an exact ATen overload and its supported positional signature."""
-    return (
-        isinstance(node, Node) and node.op == "call_function"
-        and str(node.target) == "aten." + target
-        and len(node.args) in arities and not node.kwargs
-    )
-
-
 def tensor_shape(node):
     """Return the static float32 shape required by the fusion rules."""
     value = node.meta.get("val") if isinstance(node, Node) else None

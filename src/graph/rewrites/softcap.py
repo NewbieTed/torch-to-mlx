@@ -5,7 +5,7 @@ from math import isfinite, prod
 
 import mlx.core as mx
 
-from .utils import op, tensor_shape
+from .utils import tensor_shape
 
 
 @cache
@@ -43,30 +43,20 @@ def softcap_mask(scores, mask, cap):
     return out
 
 
-def match_softcap_mask(node):
-    if not op(node, "add.Tensor", 2):
+def select_softcap_mask(node, *, pattern):
+    match = pattern.match(node)
+    if match is None:
         return None
-    for capped, mask in (node.args, node.args[::-1]):
-        if not op(capped, "mul.Tensor", 2):
-            continue
-        for activation, cap in (capped.args, capped.args[::-1]):
-            if type(cap) not in (float, int) or not isfinite(cap) or cap <= 0:
-                continue
-            if not op(activation, "tanh.default", 1):
-                continue
-            division = activation.args[0]
-            if not (op(division, "div.Tensor", 2) or op(division, "div.Scalar", 2)):
-                continue
-            scores, divisor = division.args
-            if type(divisor) not in (float, int) or divisor != cap:
-                continue
-            shape, mask_shape = tensor_shape(scores), tensor_shape(mask)
-            if not shape or mask_shape is None or len(mask_shape) > len(shape):
-                continue
-            if tensor_shape(node) != shape or any(
-                extent not in (1, target)
-                for extent, target in zip(reversed(mask_shape), reversed(shape))
-            ):
-                continue
-            return (scores, mask, float(cap)), (capped, activation, division)
-    return None
+    values, matched = match
+    scores, mask, cap = values["scores"], values["mask"], values["cap"]
+    if type(cap) not in (float, int) or not isfinite(cap) or cap <= 0:
+        return None
+    shape, mask_shape = tensor_shape(scores), tensor_shape(mask)
+    if not shape or mask_shape is None or len(mask_shape) > len(shape):
+        return None
+    if tensor_shape(node) != shape or any(
+        extent not in (1, target)
+        for extent, target in zip(reversed(mask_shape), reversed(shape))
+    ):
+        return None
+    return (scores, mask, float(cap)), matched[1:]  # Select the fused cap-and-mask kernel.

@@ -15,6 +15,7 @@ class Definition:
     name: str
     function: Callable
     examples: tuple[torch.Tensor, ...]
+    dynamic_shapes: tuple | None = None
 
 
 def rms_norm(x, weight, epsilon):
@@ -25,9 +26,79 @@ def rms_norm(x, weight, epsilon):
     return normalized * weight
 
 
+def swiglu(gate, up):
+    return torch.nn.functional.silu(gate) * up
+
+
+def rotary_half(x, cosines, sines):
+    half = x.shape[-1] // 2
+    rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+    return x * cosines + rotated * sines
+
+
+def softcap_mask(scores, mask, cap):
+    return torch.tanh(scores / cap) * cap + mask
+
+
+def masked_attention(scores, mask, value):
+    return torch.softmax(scores + mask, dim=-1) @ value
+
+
+def unmasked_attention(scores, value):
+    return torch.softmax(scores, dim=-1) @ value
+
+
+def query_key(query, key):
+    return query @ key.transpose(-1, -2)
+
+
+def score_multiply(scores, scale):
+    return scores * scale
+
+
+def score_divide(scores, scale):
+    return scores / scale
+
+
+def repeat_kv(source, query):
+    batch, heads, length, width = source.shape
+    groups = query.shape[1] // heads
+    expanded = source.unsqueeze(2).expand(batch, heads, groups, length, width)
+    return expanded.reshape(batch, heads * groups, length, width)
+
+
 def definitions():
+    batch = torch.export.Dim("batch", min=1, max=16)
+    length = torch.export.Dim("length", min=1, max=4096)
+    width = torch.export.Dim("width", min=2, max=512)
+    half = torch.export.Dim("half", min=1, max=256)
+    heads = torch.export.Dim("heads", min=1, max=32)
+    kv_heads = torch.export.Dim("kv_heads", min=1, max=4)
+    query_heads = torch.export.Dim("query_heads", min=8, max=64)
+    q = torch.zeros(2, 8, 3, 8)
+    k = torch.zeros(2, 2, 5, 8)
+    scores = torch.zeros(2, 8, 3, 5)
+    mask = torch.zeros(2, 1, 3, 5)
+    value = torch.zeros(2, 8, 5, 8)
     return (
         Definition("rms_norm", rms_norm, (
             torch.zeros(2, 3, 8), torch.ones(8), torch.tensor(1e-5),
+        )),
+        Definition("swiglu", swiglu, (torch.zeros(2, 3), torch.ones(2, 3))),
+        Definition("rotary_half", rotary_half, (
+            torch.zeros(2, 3, 5, 8), torch.ones(2, 1, 5, 8), torch.ones(2, 1, 5, 8),
+        ), (
+            {0: batch, 1: heads, 2: length, 3: 2 * half},
+            {0: batch, 2: length, 3: 2 * half}, {0: batch, 2: length, 3: 2 * half},
+        )),
+        Definition("softcap_mask", softcap_mask, (scores, mask, torch.tensor(50.0))),
+        Definition("masked_attention", masked_attention, (scores, mask, value)),
+        Definition("unmasked_attention", unmasked_attention, (scores, value)),
+        Definition("query_key", query_key, (q, torch.zeros(2, 8, 5, 8))),
+        Definition("score_multiply", score_multiply, (scores, torch.tensor(0.125))),
+        Definition("score_divide", score_divide, (scores, torch.tensor(8.0))),
+        Definition("repeat_kv", repeat_kv, (k, q), (
+            {0: batch, 1: kv_heads, 2: length, 3: width},
+            {0: batch, 1: query_heads, 3: width},
         )),
     )

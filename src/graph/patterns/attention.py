@@ -1,0 +1,80 @@
+"""Compose cached attention, score-scaling, and KV-layout pattern graphs."""
+
+from math import isfinite
+
+import torch
+from torch.fx import Node
+
+from ..rewrites.utils import tensor_shape
+
+
+def _constant_scale(value, buffers):
+    if type(value) in (float, int):
+        return float(value)
+    if tensor_shape(value) != ():
+        return None
+    if value.name in buffers:
+        return float(buffers[value.name].item())
+    if (
+        str(value.target) == "aten.full.default" and len(value.args) == 2
+        and value.args[0] == [] and type(value.args[1]) in (float, int)
+    ):
+        return float(torch.tensor(value.args[1], dtype=torch.float32).item())
+    return None
+
+
+def _score_scale(node, patterns, buffers):
+    scale, removed = 1.0, []
+    while True:
+        multiply = patterns["score_multiply"].match(node)
+        match = multiply or patterns["score_divide"].match(node)
+        if match is None:
+            break
+        values, matched = match
+        factor = values["scale"]
+        constant = _constant_scale(factor, buffers)
+        # Commutative matching can bind the constant as the first input.
+        if constant is None and multiply is not None:
+            factor = values["scores"]
+            constant = _constant_scale(factor, buffers)
+            source = values["scale"]
+        else:
+            source = values["scores"]
+        if constant is None or not isfinite(constant) or constant <= 0:
+            return None
+        scale *= constant if multiply is not None else 1.0 / constant
+        removed.extend(matched)
+        # Bound buffer placeholders belong to the exported signature and must survive.
+        if isinstance(factor, Node) and factor.op == "call_function":
+            removed.append(factor)
+        node = source
+    if not isfinite(scale) or scale <= 0:
+        return None
+    return node, scale, removed
+
+
+def match_attention(node, patterns, buffers):
+    core = patterns["masked_attention"].match(node) or patterns["unmasked_attention"].match(node)
+    if core is None:
+        return None
+    values, matched = core
+    scaled = _score_scale(values["scores"], patterns, buffers)
+    if scaled is None:
+        return None
+    scores, scale, scale_chain = scaled
+    product = patterns["query_key"].match(scores)
+    if product is None:
+        return None
+    query_key, score_chain = product
+    query, repeated_key = query_key["query"], query_key["key"]
+    repeated_value = values["value"]
+    keys = patterns["repeat_kv"].match(repeated_key, inputs={"query": query})
+    values_match = patterns["repeat_kv"].match(repeated_value, inputs={"query": query})
+    key, key_chain = (repeated_key, ()) if keys is None else (keys[0]["source"], keys[1])
+    value, value_chain = (repeated_value, ()) if values_match is None else (values_match[0]["source"], values_match[1])
+    captures = {
+        "query": query, "key": key, "value": value, "scale": scale, "mask": values.get("mask"),
+        "repeated_key": repeated_key, "repeated_value": repeated_value,
+    }
+    removed = (*matched[1:], *scale_chain, *score_chain, *key_chain, *value_chain)
+    return captures, removed

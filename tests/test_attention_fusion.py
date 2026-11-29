@@ -27,6 +27,28 @@ class Attention(torch.nn.Module):
 
 
 class AttentionFusionTests(unittest.TestCase):
+    def test_constant_buffer_scale_preserves_the_exported_input_signature(self):
+        class BufferedScale(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("divisor", torch.tensor(8.0))
+
+            def forward(self, q, k, v, mask):
+                scores = (q @ k.transpose(2, 3)) / self.divisor
+                return torch.softmax(scores + mask, -1, dtype=torch.float32) @ v
+
+        generator = torch.Generator().manual_seed(67)
+        args = (
+            torch.randn(1, 2, 3, 64, generator=generator),
+            torch.randn(1, 2, 5, 64, generator=generator),
+            torch.randn(1, 2, 5, 64, generator=generator), torch.zeros(1, 1, 3, 5),
+        )
+        model = BufferedScale()
+        executor = MlxForward(torch.export.export(model, args))
+        self.assertEqual(executor.fused_attention_count, 1)
+        (actual,) = executor(*(mx.array(value.numpy()) for value in args))
+        np.testing.assert_allclose(np.asarray(actual), model(*args).numpy(), atol=1e-5, rtol=1e-4)
+
     def test_constant_score_scaling_variants_and_unsafe_boundaries(self):
         class ScaledAttention(torch.nn.Module):
             def __init__(self, variant):

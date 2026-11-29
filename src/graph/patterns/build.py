@@ -57,6 +57,7 @@ def _fingerprint(definition):
         "function": _sources(definition.function),
         "examples": [(tuple(value.shape), str(value.dtype), str(value.device), value.tolist())
                      for value in definition.examples],
+        "dynamic_shapes": repr(definition.dynamic_shapes),
         "dependencies": [path.read_text() for path in dependencies],
     })
 
@@ -87,7 +88,8 @@ def build_patterns(directory=None, definitions=None):
             graph = storage.load_graph(path, fingerprint)
             pattern = Pattern(graph)
         except (OSError, ValueError, KeyError, TypeError, IndexError):
-            program = capture(_Module(definition.function), definition.examples)
+            shapes = None if definition.dynamic_shapes is None else {"args": definition.dynamic_shapes}
+            program = capture(_Module(definition.function), definition.examples, dynamic_shapes=shapes)
             names = iter(inspect.signature(definition.function).parameters)
             graph = storage.encode_graph(canonicalization.canonicalize(program.graph), names)
             pattern = Pattern(graph)

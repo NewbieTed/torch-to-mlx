@@ -63,3 +63,24 @@ class TransformerFusionTests(unittest.TestCase):
             "rms_norm": 0, "rotary_half": 0, "swiglu": 1, "softcap_mask": 0,
         })
         self.assert_matches(executor(*(mx.array(value.numpy()) for value in args)), model(*args))
+
+    def test_rotary_shape_expressions_follow_model_width_and_slice_bounds(self):
+        class Rotation(torch.nn.Module):
+            def forward(self, x, cosines, sines):
+                width = x.shape[-1]
+                # Explicit ends and steps must match the equivalent open-ended template slices.
+                first = torch.ops.aten.slice.Tensor(x, -1, 0, width // 2, 1)
+                second = torch.ops.aten.slice.Tensor(x, -1, width // 2, width, 1)
+                rotated = torch.cat((-second, first), 3)
+                return rotated * sines + cosines * x
+
+        generator = torch.Generator().manual_seed(73)
+        for width in (12, 64):
+            with self.subTest(width=width):
+                args = tuple(torch.randn(shape, generator=generator) for shape in (
+                    (1, 5, 7, width), (1, 1, 7, width), (1, 1, 7, width),
+                ))
+                model = Rotation()
+                graph = MlxForward(torch.export.export(model, args))
+                self.assertEqual(graph.transformer_fusion_counts["rotary_half"], 1)
+                self.assert_matches(graph(*(mx.array(value.numpy()) for value in args)), (model(*args),))
