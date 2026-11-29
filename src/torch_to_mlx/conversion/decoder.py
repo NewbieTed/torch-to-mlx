@@ -4,6 +4,7 @@ import torch
 
 from ..graph.capture import capture
 from ..graph.executor import MlxForward
+from ..graph.patterns import build_patterns
 from ..models import adapter_for
 from ..runtime.decoder import MlxDecoder, decode_inputs, prefill_inputs
 
@@ -27,6 +28,7 @@ class CachedDecoder(MlxDecoder):
         self.optimize_attention = optimize_attention
         self.optimize_transformer = optimize_transformer
         self.optimize_bias = optimize_bias
+        self.patterns = build_patterns() if optimize_transformer else {}
         self.shared_parameters = {}  # Keep one MLX array per source parameter across captures.
 
     def export_prefill(self, inputs):
@@ -56,6 +58,7 @@ class CachedDecoder(MlxDecoder):
             prefix_index_input=prefix_index_input,
             optimize_bias=self.optimize_bias,
             shared_parameters=self.shared_parameters,
+            patterns=self.patterns,
         )
 
     def prefill(self, prompt):

@@ -10,6 +10,7 @@ COMMANDS = {
     "generate": "Generate text using MLX graphs",
     "export": "Save runnable MLX prefill and decode graphs",
     "benchmark": "Measure saved graphs or a native MLX-LM checkpoint",
+    "build-patterns": "Incrementally prepare cached optimization pattern graphs",
 }
 
 
@@ -25,7 +26,7 @@ def main(argv=None):
         parser.print_help()
         return
     command = parser.parse_args(argv[:1]).command
-    import_module(f".cli.{command}", __package__).main(argv[1:])
+    import_module(f".cli.{command.replace('-', '_')}", __package__).main(argv[1:])
 
 
 if __name__ == "__main__":

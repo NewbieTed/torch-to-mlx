@@ -14,9 +14,10 @@ when the graph has matching positive constant cap values and FP32 tensor shapes.
 Active-prefix decoding is available as an export option.
 
 Before fusion, a shared canonicalization pass normalizes FP32 square expressions,
-operator arguments, reduction axes, and identity casts. RMSNorm uses a declarative
-pattern with shared operand-order matching and repeated-input checks, then selects
-the existing MLX fast implementation when its shape and dtype requirements hold.
+operator arguments, reduction axes, and identity casts. RMSNorm is defined as an
+executable PyTorch function. Its prebuilt ATen graph is matched with shared
+operand-order handling and repeated-input checks, then lowered to MLX fast RMSNorm
+when its numerical, shape, and dtype requirements hold.
 
 New artifacts save prefill and decode traces in one MLX archive with shared
 model weights. The runtime also accepts older two-file artifacts.
@@ -47,6 +48,31 @@ The command also runs as `python -m torch_to_mlx`. Each subcommand has
 Transformers versions. Pass the cached checkpoint directory to
 `benchmark --native-snapshot`.
 
+## Pattern builds
+
+Conversion runs an incremental pattern-build preflight before graph optimization.
+Cached prefill and decode captures share the prepared pattern snapshot. Each
+registered pattern is traced and canonicalized only when its function, referenced
+local helpers or configuration, example inputs, PyTorch version, or shared build
+dependencies change. Unchanged graph files retain their timestamps. Matching
+consumes the prepared graphs, and saved-model execution uses the MLX artifact.
+
+Run the same preflight independently with
+
+```sh
+.venv/bin/torch-to-mlx build-patterns
+```
+
+On macOS, the default cache is `~/Library/Caches/torch-to-mlx/patterns`.
+`XDG_CACHE_HOME` overrides the cache base, and `TORCH_TO_MLX_PATTERN_CACHE`
+selects the complete cache directory. The standalone command also accepts
+`--cache-dir`. Cached graphs and the manifest are readable JSON. Content-addressed
+graph files are written atomically, and the manifest is published after every
+required graph is ready. A build failure stops conversion before optimization.
+
+RMSNorm is the first function-defined pattern. Attention, rotary, SwiGLU, and
+soft-cap rewrites retain their existing matchers during the incremental migration.
+
 ## Project layout
 
 The Python package lives under `src/torch_to_mlx/`. Tests live at the root in
@@ -55,11 +81,19 @@ The Python package lives under `src/torch_to_mlx/`. Tests live at the root in
 | Package | Responsibility |
 | --- | --- |
 | `torch_to_mlx.graph` | Capture PyTorch graphs, apply architecture-independent rewrites, and lower operators to MLX |
+| `torch_to_mlx.graph.patterns` | Define executable patterns, incrementally build JSON graphs, and match prepared graphs |
+| `torch_to_mlx.graph.rewrites` | Select optimized implementations and replace matched subgraphs |
 | `torch_to_mlx.models` | Adapt model-specific forward calls, masks, and cache state for capture |
 | `torch_to_mlx.conversion` | Coordinate prefill and decode capture, reference checks, and artifact export |
 | `torch_to_mlx.runtime` | Load and run saved MLX graphs without importing PyTorch |
 | `torch_to_mlx.cli` | Provide verification, generation, export, and benchmark commands |
 | `tests/` | Cover graph rewrites, generation parity, and artifact reload |
+
+The pattern package separates `definitions.py` for mathematical functions,
+`build.py` for dependency fingerprints and preflight, `storage.py` for atomic JSON
+cache files, and `matching.py` for graph matching. Shared FX utilities live in
+`graph/rewrites/utils.py`; `graph/canonicalize.py` normalizes both traced patterns
+and model graphs.
 
 The goal is to support more autoregressive architectures through the same
 graph pipeline. To add one, implement the

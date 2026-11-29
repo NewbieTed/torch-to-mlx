@@ -5,7 +5,7 @@ from math import isfinite
 import mlx.core as mx
 import torch
 
-from .patterns import op, rewrite_graph, tensor_shape
+from .utils import op, rewrite_graph, tensor_shape
 
 
 def fused_attention(query, key, value, scale, mask):

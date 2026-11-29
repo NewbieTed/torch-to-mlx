@@ -5,7 +5,7 @@ from math import isfinite, prod
 
 import mlx.core as mx
 
-from .patterns import op, tensor_shape
+from .utils import op, tensor_shape
 
 
 @cache

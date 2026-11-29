@@ -8,7 +8,7 @@ from copy import deepcopy
 
 import torch
 
-from .rewrites.patterns import tensor_shape
+from .rewrites.utils import tensor_shape
 
 
 _NORMALIZED_OPS = {

@@ -1,0 +1,104 @@
+"""Incrementally build pattern graphs before model optimization starts."""
+
+import inspect
+import json
+import os
+from pathlib import Path
+import sys
+
+import torch
+
+from .. import canonicalize as canonicalization
+from ..capture import capture
+from . import definitions as catalog
+from .matching import Pattern
+from . import storage
+
+
+class _Module(torch.nn.Module):
+    def __init__(self, function):
+        super().__init__()
+        self.function = function
+
+    def forward(self, *args):
+        return self.function(*args)
+
+
+def _sources(function, seen=None):
+    """Track local helper functions and referenced immutable configuration transitively."""
+    seen = set() if seen is None else seen
+    if function in seen:
+        return []
+    seen.add(function)
+    result = [(function.__module__, function.__qualname__, inspect.getsource(function),
+               repr(function.__defaults__), repr(function.__kwdefaults__))]
+    closure = inspect.getclosurevars(function)
+    for name, value in sorted((closure.globals | closure.nonlocals).items()):
+        if inspect.isfunction(value) and (
+            value.__module__ == function.__module__ or value.__module__.startswith("torch_to_mlx")
+        ):
+            result.extend(_sources(value, seen))
+        elif inspect.ismodule(value) and value.__name__.startswith("torch_to_mlx"):
+            for attribute in function.__code__.co_names:
+                helper = getattr(value, attribute, None)
+                if inspect.isfunction(helper):
+                    result.extend(_sources(helper, seen))
+        elif value is None or type(value) in (bool, int, float, str, tuple, list, dict):
+            result.append((name, storage.digest(value)))
+    return result
+
+
+def _fingerprint(definition):
+    dependencies = (Path(__file__), Path(canonicalization.__file__), Path(storage.__file__),
+                    Path(__file__).parent.parent / "rewrites" / "utils.py",
+                    Path(__file__).parent.parent / "capture.py")
+    return storage.digest({
+        "format": storage.FORMAT_VERSION, "torch": torch.__version__, "name": definition.name,
+        "function": _sources(definition.function),
+        "examples": [(tuple(value.shape), str(value.dtype), str(value.device), value.tolist())
+                     for value in definition.examples],
+        "dependencies": [path.read_text() for path in dependencies],
+    })
+
+
+def cache_directory():
+    override = os.environ.get("TORCH_TO_MLX_PATTERN_CACHE")
+    if override:
+        return Path(override).expanduser()
+    base = Path(os.environ["XDG_CACHE_HOME"]) if "XDG_CACHE_HOME" in os.environ else (
+        Path.home() / "Library" / "Caches" if sys.platform == "darwin" else Path.home() / ".cache"
+    )
+    return base / "torch-to-mlx" / "patterns"
+
+
+def build_patterns(directory=None, definitions=None):
+    """Return a ready-to-use snapshot. Matching never traces or rebuilds patterns."""
+    directory = cache_directory() if directory is None else Path(directory)
+    definitions = catalog.definitions() if definitions is None else tuple(definitions)
+    if len({definition.name for definition in definitions}) != len(definitions):
+        raise ValueError("pattern names must be unique")
+    manifest = {"format": storage.FORMAT_VERSION, "patterns": {}}
+    patterns = {}
+    for definition in definitions:
+        fingerprint = _fingerprint(definition)
+        filename = f"{fingerprint}.json"
+        path = directory / filename
+        try:
+            graph = storage.load_graph(path, fingerprint)
+            pattern = Pattern(graph)
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            program = capture(_Module(definition.function), definition.examples)
+            names = iter(inspect.signature(definition.function).parameters)
+            graph = storage.encode_graph(canonicalization.canonicalize(program.graph), names)
+            pattern = Pattern(graph)
+            storage.write_json(path, {
+                "format": storage.FORMAT_VERSION, "fingerprint": fingerprint,
+                "checksum": storage.digest(graph), "graph": graph,
+            })
+        patterns[definition.name] = pattern
+        manifest["patterns"][definition.name] = {"fingerprint": fingerprint, "file": filename}
+    manifest_path = directory / "manifest.json"
+    content = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    if not manifest_path.exists() or manifest_path.read_text() != content:
+        storage.write_json(manifest_path, manifest)  # Publish only after every required pattern is ready.
+    return patterns

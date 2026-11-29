@@ -8,6 +8,7 @@ from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
 from torch.fx import map_arg
 
 from .canonicalize import canonicalize
+from .patterns import build_patterns
 from .operators import DTYPES, UnsupportedGraphError, _linear, _linear_unfused, _lowering, _prefix_select
 from .rewrites.attention import fuse_attention, fused_attention
 from .rewrites.transformer import fuse_transformer_ops
@@ -23,7 +24,7 @@ class MlxForward:
 
     def __init__(
         self, program, *, optimize_attention=True, optimize_transformer=True, prefix_index_input=None,
-        optimize_bias=True, shared_parameters=None,
+        optimize_bias=True, shared_parameters=None, patterns=None,
     ):
         signature = program.graph_signature
         if program.range_constraints:
@@ -31,6 +32,9 @@ class MlxForward:
         if any(spec.kind != OutputKind.USER_OUTPUT for spec in signature.output_specs):
             raise UnsupportedGraphError("only stateless user outputs are supported")
 
+        # Standalone callers run the same incremental preflight as a conversion session.
+        if optimize_transformer and patterns is None:
+            patterns = build_patterns()
         graph = canonicalize(program.graph)  # Normalize equivalent representations before matching any fusion.
         self.fused_attention_count = 0
         if optimize_attention:
@@ -47,7 +51,7 @@ class MlxForward:
         )
         self.transformer_fusion_counts = {}
         if optimize_transformer:
-            graph, self.transformer_fusion_counts = fuse_transformer_ops(graph)  # Fuse RMSNorm, RoPE, and SwiGLU.
+            graph, self.transformer_fusion_counts = fuse_transformer_ops(graph, patterns)  # Match prepared patterns.
         self.nodes = tuple(graph.nodes)
         unsupported = defaultdict(list)
         for node in self.nodes:

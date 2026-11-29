@@ -1,12 +1,12 @@
 """Fuse normalization, rotary application, and gated activation in exported graphs."""
 
-from functools import cache
+from functools import cache, partial
 from math import isfinite
 
 import mlx.core as mx
 import torch
 
-from .patterns import Call, Capture, op, rewrite_graph, tensor_shape
+from .utils import op, rewrite_graph, tensor_shape
 from .softcap import match_softcap_mask, softcap_mask
 
 
@@ -72,39 +72,19 @@ def rotary_half(x, cosines, sines):
     return out
 
 
-# Describe the mathematical structure once. Operand-order handling and repeated
-# captures are shared by every declarative pattern.
-_RMS_INPUT = Capture("x", lambda value: tensor_shape(value) is not None)
-_RMS_PATTERN = Call("mul.Tensor", (
-    Call("mul.Tensor", (
-        _RMS_INPUT,
-        Call("rsqrt.default", (
-            Call("add.Tensor", (
-                Call("mean.dim", (
-                    Call("pow.Tensor_Scalar", (_RMS_INPUT, 2)),
-                    Capture("axes"), True,
-                )),
-                Capture("epsilon", lambda value: type(value) in (int, float) and isfinite(value) and value > 0),
-            ), commutative=True),
-        )),
-    ), commutative=True),
-    Capture("weight", lambda value: tensor_shape(value) is not None),
-), commutative=True)
-
-
-def _rms_norm(node):
-    """Recognize RMSNorm and check the requirements of the MLX fast replacement."""
-    match = _RMS_PATTERN.match(node)
+def _rms_norm(node, *, pattern):
+    """Validate a function-derived RMSNorm match before selecting the MLX primitive."""
+    match = pattern.match(node)
     if match is None:
         return None
     values, matched = match
-    x, weight, axes = values["x"], values["weight"], values["axes"]
+    x, weight, epsilon = values["x"], values["weight"], values["epsilon"]
     shape = tensor_shape(x)
     if (
-        isinstance(axes, (list, tuple)) and tuple(axes) == (len(shape) - 1,)
-        and tensor_shape(weight) == (shape[-1],) and tensor_shape(node) == shape
+        shape and tensor_shape(weight) == (shape[-1],) and tensor_shape(node) == shape
+        and type(epsilon) in (int, float) and isfinite(epsilon) and epsilon > 0
     ):
-        return (x, weight, float(values["epsilon"])), matched[1:]  # Select the registered MLX RMSNorm implementation.
+        return (x, weight, float(epsilon)), matched[1:]  # Select the existing fast RMSNorm lowering.
     return None
 
 
@@ -167,5 +147,10 @@ TRANSFORMER_RULES = (
 )
 
 
-def fuse_transformer_ops(graph):
-    return rewrite_graph(graph, TRANSFORMER_RULES)
+def fuse_transformer_ops(graph, patterns):
+    # Patterns are a complete build snapshot prepared before graph optimization.
+    rules = tuple(
+        (partial(matcher, pattern=patterns["rms_norm"]) if matcher is _rms_norm else matcher, implementation)
+        for matcher, implementation in TRANSFORMER_RULES
+    )
+    return rewrite_graph(graph, rules)
