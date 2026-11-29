@@ -19,12 +19,15 @@ def tensor_shape(node):
 def rewrite_graph(graph, rules):
     """Apply the first matching rule at each node on a copy of the capture.
 
-    Matchers return replacement inputs and the matched nodes in consumer-first
-    order. Only nodes with no remaining users are removed.
+    Selectors return replacement inputs and internal nodes in consumer-first
+    order. The final candidate node is replaced here. Internal nodes with other
+    consumers remain available to those parts of the original computation.
     """
     graph = deepcopy(graph)  # Keep the original PyTorch export executable for comparisons.
     counts = {replacement.__name__: 0 for _, replacement in rules}
     for node in tuple(graph.nodes):
+        # Iterate over the original candidates so inserted replacements are not
+        # reconsidered by this pass. Registry order breaks ties between rules.
         if not node.users:
             continue
         for matcher, implementation in rules:
@@ -54,5 +57,5 @@ def rewrite_graph(graph, rules):
             if not original.users:
                 graph.erase_node(original)
         counts[implementation.__name__] += 1
-    graph.lint()
+    graph.lint()  # Check graph ownership and dependency order after substitution.
     return graph, counts

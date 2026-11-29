@@ -10,9 +10,12 @@ from .utils import tensor_shape
 
 @cache
 def _kernel(shape, mask_shape):
+    """Specialize mask addressing for a fixed score shape and broadcast layout."""
     # Inputs are made contiguous by Metal's wrapper. Address the small mask directly
     # instead of materializing its broadcast across every attention head.
     padded = (1,) * (len(shape) - len(mask_shape)) + mask_shape
+    # A broadcast axis contributes zero to the mask address. Other axes use the
+    # corresponding score coordinate and the contiguous mask's logical stride.
     terms = [
         f"((i / {prod(shape[axis + 1:])}u) % {extent}u) * {prod(padded[axis + 1:])}u"
         for axis, extent in enumerate(padded) if extent != 1
@@ -32,7 +35,11 @@ def _kernel(shape, mask_shape):
 
 
 def softcap_mask(scores, mask, cap):
-    """Keep score division, tanh, rescaling, and mask addition in one Metal pass."""
+    """Keep division, tanh, rescaling, and additive masking in one Metal pass.
+
+    Masking follows the nonlinear cap so excluded scores retain their mask
+    values. Matmul and softmax remain separate operations around this kernel.
+    """
     if mx.default_device() == mx.cpu:
         return mx.tanh(scores / cap) * cap + mask
     (out,) = _kernel(scores.shape, mask.shape)(  # Replace soft capping and additive masking with one kernel.
@@ -44,6 +51,7 @@ def softcap_mask(scores, mask, cap):
 
 
 def select_softcap_mask(node, *, pattern):
+    """Check the cap and broadcast layout before selecting the Metal implementation."""
     match = pattern.match(node)
     if match is None:
         return None

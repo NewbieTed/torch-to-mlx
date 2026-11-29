@@ -9,6 +9,7 @@ from ..rewrites.utils import tensor_shape
 
 
 def _constant_scale(value, buffers):
+    """Read a literal or captured constant while retaining scalar-tensor rounding."""
     if type(value) in (float, int):
         return float(value)
     if tensor_shape(value) != ():
@@ -24,6 +25,11 @@ def _constant_scale(value, buffers):
 
 
 def _score_scale(node, patterns, buffers):
+    """Walk a constant scaling chain and return its input, scale, and matched nodes.
+
+    The final product becomes fast attention's scale argument. Dynamic or invalid
+    factors reject the fusion so their original graph calculations are retained.
+    """
     scale, removed = 1.0, []
     while True:
         multiply = patterns["score_multiply"].match(node)
@@ -54,6 +60,12 @@ def _score_scale(node, patterns, buffers):
 
 
 def match_attention(node, patterns, buffers):
+    """Compose attention subpatterns into captures for replacement validation.
+
+    Start at softmax(scores [+ mask]) @ value, trace the score scaling back to
+    query @ key.T, and recover original KV heads when their repetition matches.
+    Kernel-specific shape checks belong to the attention rewrite.
+    """
     core = patterns["masked_attention"].match(node) or patterns["unmasked_attention"].match(node)
     if core is None:
         return None
@@ -68,6 +80,8 @@ def match_attention(node, patterns, buffers):
     query_key, score_chain = product
     query, repeated_key = query_key["query"], query_key["key"]
     repeated_value = values["value"]
+    # Prebinding the query makes the repeat count depend on this attention site's
+    # head ratio instead of the head counts used when tracing the pattern.
     keys = patterns["repeat_kv"].match(repeated_key, inputs={"query": query})
     values_match = patterns["repeat_kv"].match(repeated_value, inputs={"query": query})
     key, key_chain = (repeated_key, ()) if keys is None else (keys[0]["source"], keys[1])
@@ -76,5 +90,7 @@ def match_attention(node, patterns, buffers):
         "query": query, "key": key, "value": value, "scale": scale, "mask": values.get("mask"),
         "repeated_key": repeated_key, "repeated_value": repeated_value,
     }
+    # The rewrite removes the final output itself. Supply its internal consumers
+    # before their dependencies so shared or externally used nodes can survive.
     removed = (*matched[1:], *scale_chain, *score_chain, *key_chain, *value_chain)
     return captures, removed

@@ -25,6 +25,7 @@ class UnsupportedGraphError(ValueError):
 
 
 def _linear(x, weight, bias=None):
+    """Apply PyTorch linear weights stored as [output_features, input_features]."""
     w = mx.swapaxes(weight, -1, -2)  # PyTorch stores weights as [out, in].
     return mx.matmul(x, w) if bias is None else mx.addmm(bias, x, w)  # Fuse the bias into the matmul.
 
@@ -36,6 +37,7 @@ def _linear_unfused(x, weight, bias=None):
 
 
 def _addmm(bias, mat1, mat2, *, beta=1, alpha=1):
+    """Preserve scaled bias/product semantics, including ignored bias at beta=0."""
     if beta == 0:
         # PyTorch ignores the bias entirely at beta=0, including any NaNs or infinities.
         product = mx.matmul(mat1, mat2)
@@ -44,6 +46,7 @@ def _addmm(bias, mat1, mat2, *, beta=1, alpha=1):
 
 
 def _layer_norm(x, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_enable=True):
+    """Normalize trailing axes, flattening them for MLX's last-axis primitive."""
     shape = tuple(normalized_shape)
     if not shape or x.shape[-len(shape):] != shape:
         raise UnsupportedGraphError("LayerNorm shape must match the trailing input axes")
@@ -61,6 +64,7 @@ def _layer_norm(x, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_ena
 
 
 def _gelu(x, *, approximate="none"):
+    """Choose the MLX GELU formula matching the captured approximation mode."""
     if approximate == "none":
         return nn.gelu(x)  # Use MLX's error-function GELU for the exact PyTorch variant.
     if approximate == "tanh":
@@ -69,11 +73,13 @@ def _gelu(x, *, approximate="none"):
 
 
 def _embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=False):
+    """Look up token rows in the embedding table."""
     # These options affect gradients only. Embedding forward is row selection.
     return mx.take(weight, indices, axis=0)  # Gather one embedding row per token.
 
 
 def _slice(x, dim=0, start=None, end=None, step=1):
+    """Normalize Python slice bounds before applying them to an MLX tensor."""
     if step <= 0:
         raise UnsupportedGraphError("slice step must be positive")
     if step > 2**31 - 1:
@@ -86,6 +92,7 @@ def _slice(x, dim=0, start=None, end=None, step=1):
 
 
 def _expand(x, size, *, implicit=False):
+    """Resolve retained -1 extents and broadcast to the requested shape."""
     leading = len(size) - x.ndim
     if leading < 0 or -1 in size[:leading]:
         raise UnsupportedGraphError(f"invalid expand from {x.shape} to {size}")
@@ -94,10 +101,12 @@ def _expand(x, size, *, implicit=False):
 
 
 def _split_at(x, boundaries, dim):
+    """Return tuple outputs, preserving repeated boundaries and empty pieces."""
     return tuple(mx.split(x, boundaries, axis=dim)) if boundaries else (x,)
 
 
 def _split(x, split_size, dim=0):
+    """Split by width while allowing a shorter final piece."""
     length = x.shape[dim]
     if split_size < 0 or (split_size == 0 and length != 0):
         raise UnsupportedGraphError("invalid split size")
@@ -106,6 +115,7 @@ def _split(x, split_size, dim=0):
 
 
 def _split_sizes(x, split_sizes, dim=0):
+    """Validate explicit lengths before translating them into split boundaries."""
     if any(size < 0 for size in split_sizes) or sum(split_sizes) != x.shape[dim]:
         raise UnsupportedGraphError("split sizes must be nonnegative and sum to the axis length")
     if not split_sizes:
@@ -119,6 +129,7 @@ def _split_sizes(x, split_sizes, dim=0):
 
 
 def _chunk(x, chunks, dim=0):
+    """Derive PyTorch's chunk width, which can yield fewer outputs than requested."""
     if chunks <= 0:
         raise UnsupportedGraphError("chunk count must be positive")
     length = x.shape[dim]
@@ -129,12 +140,14 @@ def _chunk(x, chunks, dim=0):
 
 
 def _tuple_getitem(values, index):
+    """Unpack a multi-output graph value using a captured integer index."""
     if not isinstance(values, (tuple, list)) or type(index) is not int:
         raise UnsupportedGraphError("getitem requires a tuple or list and a static integer index")
     return values[index]  # Select a prior graph output without launching a GPU kernel.
 
 
 def _source_options(layout, device, pin_memory):
+    """Validate the source CPU layout/device options before MLX replay."""
     if layout not in (None, torch.strided) or device not in (None, torch.device("cpu")):
         raise UnsupportedGraphError(f"unsupported source layout or device: {layout}, {device}")
     if pin_memory:
@@ -142,10 +155,12 @@ def _source_options(layout, device, pin_memory):
 
 
 def _arange(end, **options):
+    """Supply the default start for the one-bound range overload."""
     return _arange_start(0, end, **options)
 
 
 def _arange_start(start, end, *, dtype=None, layout=None, device=None, pin_memory=None):
+    """Preserve integer versus floating default dtype inference for ranges."""
     _source_options(layout, device, pin_memory)
     if dtype is None:
         dtype = torch.int64 if isinstance(start, int) and isinstance(end, int) else torch.float32
@@ -153,6 +168,7 @@ def _arange_start(start, end, *, dtype=None, layout=None, device=None, pin_memor
 
 
 def _full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=None):
+    """Allocate a filled tensor with the captured or inferred PyTorch dtype."""
     _source_options(layout, device, pin_memory)
     if dtype is None:
         dtype = {bool: torch.bool, int: torch.int64, float: torch.float32}.get(type(fill_value))
@@ -162,22 +178,26 @@ def _full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=
 
 
 def _new_ones(x, size, *, dtype=None, layout=None, device=None, pin_memory=None):
+    """Allocate ones with the source tensor's dtype unless explicitly overridden."""
     _source_options(layout, device, pin_memory)
     return mx.ones(tuple(size), dtype=x.dtype if dtype is None else DTYPES[dtype])  # Inherit the source dtype.
 
 
 def _cast(x, dtype=None, non_blocking=False, copy=False, memory_format=None, *,
           layout=None, device=None, pin_memory=None):
+    """Apply a supported dtype conversion after checking source allocation options."""
     _source_options(layout, device, pin_memory)
     return x if dtype is None else x.astype(DTYPES[dtype])  # Source device options were validated above.
 
 
 def _to_device(x, device, dtype, non_blocking=False, copy=False, memory_format=None):
+    """Translate a captured source-device cast into the MLX dtype conversion."""
     # The captured CPU device describes the source graph. Replay still uses the active MLX device.
     return _cast(x, dtype, non_blocking, copy, memory_format, device=device)
 
 
 def _assert_metadata(x, size=None, stride=None, dtype=None, device=None, layout=None):
+    """Verify captured shape/dtype assumptions and reject explicit stride checks."""
     _source_options(layout, device, None)
     if size is not None and tuple(size) != x.shape:
         raise UnsupportedGraphError(f"expected shape {size}, got {x.shape}")
@@ -188,26 +208,31 @@ def _assert_metadata(x, size=None, stride=None, dtype=None, device=None, layout=
 
 
 def _dropout(x, p, train):
+    """Preserve evaluation-mode values and reject stochastic training dropout."""
     if train:
         raise UnsupportedGraphError("training dropout is unsupported")
     return x  # Evaluation-mode dropout is an identity.
 
 
 def _add(x, y, *, alpha=1):
+    """Apply PyTorch's optional alpha to the second operand before addition."""
     return add(x, y if alpha == 1 else y * alpha)
 
 
 def _sub(x, y, *, alpha=1, dtype):
+    """Subtract in the export's result dtype to preserve scalar promotion."""
     # Promote both operands before applying alpha so a narrower integer does not overflow early.
     x, y = mx.array(x, dtype=dtype), mx.array(y, dtype=dtype)
     return mx.subtract(x, y if alpha == 1 else y * alpha)
 
 
 def _mean(x, dim, keepdim=False, *, dtype=None):
+    """Apply the requested dtype before reducing the specified axes."""
     return mx.mean(_cast(x, dtype), axis=tuple(dim) if dim else None, keepdims=keepdim)  # Cast before reducing.
 
 
 def _diff(x, n=1, dim=-1, prepend=None, append=None):
+    """Include optional endpoint tensors before taking adjacent differences."""
     if n == 0:
         return x  # PyTorch ignores the optional endpoints for zero differences.
     if prepend is not None or append is not None:
@@ -217,6 +242,7 @@ def _diff(x, n=1, dim=-1, prepend=None, append=None):
 
 
 def _cumsum(x, dim, *, dtype=None):
+    """Preserve PyTorch's default int64 accumulation for integral inputs."""
     if dtype is None and x.dtype in (mx.bool_, mx.int32, mx.int64):
         dtype = torch.int64  # PyTorch accumulates integer and boolean inputs in int64 by default.
     x = _cast(x, dtype)
@@ -224,23 +250,32 @@ def _cumsum(x, dim, *, dtype=None):
 
 
 def _where(condition, x, y, *, dtype):
+    """Cast both branches to the captured result dtype before selection."""
     # A PyTorch scalar may promote differently than an MLX scalar, so use the captured result dtype.
     return mx.where(condition, mx.array(x, dtype=dtype), mx.array(y, dtype=dtype))
 
 
 def _softmax(x, dim, dtype=None):
+    """Preserve the requested axis and dtype using precise MLX softmax."""
     return mx.softmax(_cast(x, dtype), axis=dim, precise=True)  # Keep the requested softmax precision.
 
 
 def _sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, *,
           scale=None, enable_gqa=False):
-    """Lower PyTorch inference SDPA, including its upper-left causal convention."""
+    """Lower direct PyTorch SDPA while preserving its inference semantics.
+
+    Compatible rank-four layouts use MLX fast attention. Other batch layouts
+    and value widths use a matmul/softmax fallback. Rectangular causal masks
+    follow PyTorch's upper-left alignment, and fully excluded rows return zeros.
+    """
     if dropout_p != 0:
         raise UnsupportedGraphError("SDPA with dropout is unsupported")
     if is_causal and attn_mask is not None:
         raise UnsupportedGraphError("SDPA with both an explicit mask and is_causal is unsupported")
     scale = query.shape[-1] ** -0.5 if scale is None else scale
     queries, keys = query.shape[-2], key.shape[-2]
+    # These layout checks select a supported kernel without expanding grouped
+    # KV heads. The general path below supplies ordinary batch broadcasting.
     fast = (
         query.ndim == key.ndim == value.ndim == 4
         and query.shape[0] == key.shape[0] == value.shape[0]
@@ -265,6 +300,8 @@ def _sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, *,
     if fast:
         result = mx.fast.scaled_dot_product_attention(query, key, value, scale=scale, mask=mask)
         if isinstance(mask, mx.array):
+            # Direct SDPA defines all-excluded rows as zero. The eager-attention
+            # graph replacement has its own handling for its different semantics.
             excluded = ~mask if mask.dtype == mx.bool_ else mask == -mx.inf
             result = mx.where(mx.all(excluded, axis=-1, keepdims=True), 0, result)
         return result
@@ -283,6 +320,7 @@ def _sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, *,
 
 
 def _index_copy(x, dim, index, source):
+    """Return a cache update as a new value, scattering along the token axis."""
     # MLX's scatter expects one destination index per source element.
     shape = [1] * x.ndim
     shape[dim] = index.shape[0]
@@ -291,6 +329,7 @@ def _index_copy(x, dim, index, source):
 
 
 def _index(x, indices):
+    """Translate ATen's retained axes and integer-coordinate gathers."""
     if any(index is not None and index.dtype not in (mx.int32, mx.int64) for index in indices):
         raise UnsupportedGraphError("advanced indexing requires integer tensors; boolean masks have data-dependent shapes")
     # ATen uses None to keep an axis. MLX's None would add an axis, so use a full slice.
@@ -298,6 +337,7 @@ def _index(x, indices):
 
 
 def _prefix_select(x, dim, index):
+    """Use a slice for an input the caller guarantees is a contiguous prefix."""
     # The caller promises that this designated input is arange(index.size).
     return _slice(x, dim, 0, index.size)  # Read the contiguous prefix without a gather.
 
@@ -374,6 +414,8 @@ LOWERINGS = {
 
 
 def _lowering(node):
+    """Resolve an operator implementation and bind required export metadata."""
+    # Fused nodes use callable identity; exported ATen nodes use overload names.
     implementation = LOWERINGS.get(node.target) or LOWERINGS.get(str(node.target))
     if implementation in (_sub, _where):
         # Use the export's dtype when PyTorch and MLX scalar promotion can differ.

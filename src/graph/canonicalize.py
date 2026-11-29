@@ -11,6 +11,8 @@ import torch
 from .rewrites.utils import tensor_shape
 
 
+# Restrict schema normalization to operators covered by the current rules.
+# Other operators retain their captured arguments for their existing lowerings.
 _NORMALIZED_OPS = {
     "aten.add.Tensor", "aten.mul.Tensor", "aten.pow.Tensor_Scalar",
     "aten.square.default", "aten.mean.dim", "aten.rsqrt.default", "aten.to.dtype",
@@ -21,7 +23,11 @@ _NORMALIZED_OPS = {
 
 
 def _arguments(node):
-    """Bind supplied schema arguments uniformly and omit explicit default options."""
+    """Put named positional arguments in schema order and omit default options.
+
+    Nondefault keyword-only options remain visible to the matcher, which can
+    reject a computation whose options differ from its traced pattern.
+    """
     positional = list(node.args)
     keywords = dict(node.kwargs)
     schema = node.target._schema.arguments
@@ -39,6 +45,7 @@ def _arguments(node):
             positional.append(keywords.pop(argument.name))
         elif any(arg.name in keywords for arg in schema[index + 1:] if not arg.kwarg_only):
             positional.append(argument.default_value)
+    # Explicit trailing defaults and omitted defaults describe the same call.
     while positional:
         argument = schema[len(positional) - 1]
         value = positional[-1]
@@ -51,6 +58,11 @@ def _arguments(node):
 
 
 def canonicalize(graph):
+    """Return a normalized copy while retaining value semantics and arithmetic order.
+
+    Shape and dtype metadata prove the FP32-specific equivalences below. The
+    exported reference graph stays available for independent PyTorch checks.
+    """
     graph = deepcopy(graph)
     for node in tuple(graph.nodes):
         if node.op != "call_function" or str(node.target) not in _NORMALIZED_OPS:
@@ -69,6 +81,7 @@ def canonicalize(graph):
             if node.args[2] == torch.float32 and tensor_shape(node.args[0]) is not None:
                 node.args = node.args[:2]  # Explicit FP32 softmax matches the implicit FP32 input dtype.
         if target == "aten.to.dtype" and not node.kwargs and node.args[1:] == (torch.float32,):
+            # A cast crossing a precision boundary must remain in the graph.
             if tensor_shape(node.args[0]) is not None and tensor_shape(node) is not None:
                 node.replace_all_uses_with(node.args[0])  # Eliminate a proven FP32 identity cast.
                 graph.erase_node(node)
@@ -82,6 +95,7 @@ def canonicalize(graph):
         if target == "aten.mean.dim" and len(node.args) >= 2:
             shape = tensor_shape(node.args[0])
             if shape and node.kwargs.get("dtype") == torch.float32:
+                # An FP32 input already gives this reduction its requested dtype.
                 node.kwargs = {key: value for key, value in node.kwargs.items() if key != "dtype"}
             axes = node.args[1]
             if shape and axes and all(-len(shape) <= axis < len(shape) for axis in axes):

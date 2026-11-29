@@ -10,11 +10,13 @@ from .softcap import select_softcap_mask, softcap_mask
 
 
 def rms_norm(x, weight, eps):
+    """Run the recognized normalization with MLX's fused last-axis primitive."""
     return mx.fast.rms_norm(x, weight, eps)  # Replace square, mean, rsqrt, and scaling with one kernel.
 
 
 @cache
 def _swiglu_kernel():
+    """Create one reusable Metal kernel that computes each gated output element."""
     return mx.fast.metal_kernel(
         name="torch_mlx_swiglu",
         input_names=["gate", "up", "size"], output_names=["out"],
@@ -28,6 +30,7 @@ def _swiglu_kernel():
 
 
 def swiglu(gate, up):
+    """Execute equal-shaped gate and up tensors in a single elementwise pass."""
     if mx.default_device() == mx.cpu:
         return (gate * mx.sigmoid(gate)) * up  # Use the same gate math on CPU.
     # Export preserves this custom kernel. A compiled Python expression is traced as separate ops.
@@ -40,6 +43,7 @@ def swiglu(gate, up):
 
 @cache
 def _rotary_kernel():
+    """Create the half-rotation kernel, sharing per-token angles across heads."""
     return mx.fast.metal_kernel(
         name="torch_mlx_rotary_half",
         input_names=["x", "cosines", "sines", "heads", "length", "width", "size"],
@@ -58,7 +62,12 @@ def _rotary_kernel():
 
 
 def rotary_half(x, cosines, sines):
-    """Use the input angle tables and fuse only the rotation and blend."""
+    """Rotate [batch, heads, tokens, features] using supplied sine/cosine tables.
+
+    Selection has checked an even feature width and angle-table shapes of
+    [batch, 1, tokens, features]. Each output reads its paired feature directly,
+    avoiding a separately materialized rotated tensor.
+    """
     if mx.default_device() == mx.cpu:
         first, second = mx.split(x, 2, axis=-1)
         return x * cosines + mx.concatenate((-second, first), axis=-1) * sines  # CPU expansion.
@@ -77,6 +86,8 @@ def _rms_norm(node, *, pattern):
     if match is None:
         return None
     values, matched = match
+    # A scalar tensor epsilon can match structurally, but this MLX replacement
+    # takes a positive finite Python scalar, which is checked below.
     x, weight, epsilon = values["x"], values["weight"], values["epsilon"]
     shape = tensor_shape(x)
     if (
@@ -88,6 +99,7 @@ def _rms_norm(node, *, pattern):
 
 
 def _swiglu(node, *, pattern):
+    """Select the elementwise kernel when both captured branches have equal shapes."""
     match = pattern.match(node)
     if match is None:
         return None
@@ -100,6 +112,7 @@ def _swiglu(node, *, pattern):
 
 
 def _rotary_half(node, *, pattern):
+    """Check the vector pairing and head-broadcast angle layout required by Metal."""
     match = pattern.match(node)
     if match is None:
         return None
@@ -114,6 +127,8 @@ def _rotary_half(node, *, pattern):
     return (x, cosines, sines), matched[1:]  # Select the half-rotation Metal kernel with supplied angles.
 
 
+# Keep recognition/validation paired with the exact implementation inserted into
+# the graph. operators.py registers these same callables for execution.
 TRANSFORMER_RULES = (
     (_rms_norm, rms_norm), (_rotary_half, rotary_half), (_swiglu, swiglu),
     (select_softcap_mask, softcap_mask),
@@ -121,6 +136,7 @@ TRANSFORMER_RULES = (
 
 
 def fuse_transformer_ops(graph, patterns):
+    """Bind prepared pattern graphs to their selectors and apply the replacements."""
     # Patterns are a complete build snapshot prepared before graph optimization.
     rules = tuple(
         (partial(matcher, pattern=patterns[implementation.__name__]), implementation)

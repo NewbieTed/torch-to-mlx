@@ -12,6 +12,7 @@ from .storage import SHAPE_OPERATORS
 
 
 def _same_value(left, right):
+    """Compare graph dependencies by identity and scalar constants by value."""
     if isinstance(left, Node) or isinstance(right, Node):
         return left is right
     if type(left) in (int, float) and type(right) in (int, float):
@@ -20,7 +21,15 @@ def _same_value(left, right):
 
 
 class Pattern:
+    """A cached operator graph used as a structural template.
+
+    JSON node references use the form {"node": name}. Placeholder nodes are
+    capture boundaries. Shape-expression nodes are evaluated during matching,
+    and tensor-operation nodes identify the model computation being replaced.
+    """
+
     def __init__(self, graph):
+        """Index a single-output template and separate tensor work from shape math."""
         self.nodes = {node["name"]: node for node in graph}
         self.operations = [node for node in graph if node["op"] == "call_function" and not node.get("expression")]
         outputs = graph[-1]["args"][0]
@@ -31,6 +40,12 @@ class Pattern:
             raise ValueError("a pattern output must be an operator")
 
     def match(self, node, *, inputs=None):
+        """Return captured inputs and consumer-first matched nodes, or None.
+
+        Optional inputs prebind known values when composing subpatterns. For
+        example, KV expansion uses the query captured by the attention pattern
+        to evaluate its head-count expression.
+        """
         initial = {
             record["name"]: inputs[record["input"]] for record in self.nodes.values()
             if record["op"] == "placeholder" and inputs is not None and record["input"] in inputs
@@ -40,11 +55,14 @@ class Pattern:
                 record["input"]: bindings[name] for name, record in self.nodes.items()
                 if record["op"] == "placeholder"
             }
+            # Reverse dependency order lets graph cleanup remove consumers before
+            # their inputs. Shape arithmetic has no model nodes to remove.
             matched = tuple(bindings[record["name"]] for record in reversed(self.operations))
             return values, matched
         return None
 
     def _evaluate(self, value, bindings):
+        """Resolve a literal, bound node, or whitelisted integer shape expression."""
         if isinstance(value, list):
             return [self._evaluate(item, bindings) for item in value]
         if not isinstance(value, dict):
@@ -59,10 +77,17 @@ class Pattern:
             if not shape:
                 raise ValueError("shape expressions require a static FP32 tensor")
             source = self.nodes[record["args"][0]["node"]]
+            # Interpret axes from the end so equivalent dimensions survive a
+            # different model rank, just as last-axis reduction matching does.
             return shape[args[1] % source["rank"] - source["rank"]]
         return SHAPE_OPERATORS[record["target"]](*args)
 
     def _value(self, expected, actual, bindings):
+        """Yield consistent bindings while recursively matching one argument.
+
+        Generators retain alternatives until all downstream requirements pass.
+        Each candidate uses a new mapping, preserving earlier bindings on failure.
+        """
         if isinstance(expected, dict):
             name = expected["node"]
             record = self.nodes[name]
@@ -71,13 +96,18 @@ class Pattern:
                     if _same_value(self._evaluate(expected, bindings), actual):
                         yield bindings
                 except (KeyError, ValueError, IndexError, ZeroDivisionError):
+                    # Missing bindings or invalid shape math reject this candidate.
                     pass
                 return
             if name in bindings:
+                # Repeated template references must resolve to the same model
+                # dependency, including shared inputs such as RMSNorm's x.
                 if _same_value(bindings[name], actual):
                     yield bindings
                 return
             if record["op"] == "placeholder":
+                # Capture the boundary without inspecting its producer. A later
+                # replacement check validates the captured value's requirements.
                 yield {**bindings, name: actual}
                 return
             if not isinstance(actual, Node) or actual.op != "call_function" or str(actual.target) != record["target"]:
@@ -102,6 +132,7 @@ class Pattern:
             yield bindings
 
     def _pairs(self, pairs, bindings):
+        """Combine child matches while carrying their shared-input constraints."""
         if not pairs:
             yield bindings
             return
@@ -110,15 +141,21 @@ class Pattern:
             yield from self._pairs(pairs[1:], result)
 
     def _arguments(self, record, actual, pairs, bindings):
+        """Bind the first input before comparing dependent axes, sizes, or slices."""
         for current in self._value(*pairs[0], bindings):
             remaining = list(pairs)
-            remaining[0] = (None, None)
+            remaining[0] = (None, None)  # This pair has already matched and bound its dependencies.
             if isinstance(actual.target, torch._ops.OpOverload):
                 if not self._shape_arguments(record, actual, remaining, current):
                     continue
             yield from self._pairs(remaining, current)
 
     def _shape_arguments(self, record, actual, pairs, bindings):
+        """Compare shape-sensitive arguments semantically and mark accepted pairs.
+
+        Replacing a checked pair with (None, None) lets the remaining generic
+        argument traversal proceed without comparing its original syntax again.
+        """
         source = record["args"][0]
         if isinstance(source, list):
             source = source[0]
@@ -126,6 +163,7 @@ class Pattern:
         input_node = actual.args[0][0] if isinstance(actual.args[0], (tuple, list)) else actual.args[0]
         shape = tensor_shape(input_node)
         if record["target"] == "aten.transpose.int":
+            # Swapping axes a and b is the same operation as swapping b and a.
             if not shape or rank is None:
                 return False
             expected = record["args"][1:]
@@ -156,11 +194,15 @@ class Pattern:
                     return False
                 pairs[index] = (None, None)
             if argument.name in {"size", "shape"} and record["target"] in {"aten.expand.default", "aten.reshape.default"}:
+                # Metadata resolves inferred -1 extents. Compare the actual
+                # resulting shape against the template's evaluated expressions.
                 output_shape = tensor_shape(actual)
                 if output_shape is None:
                     return False
                 pairs[index] = (expected, list(output_shape))
         if record["target"] == "aten.slice.Tensor":
+            # Open ends, explicit ends, and negative bounds can select the same
+            # interval. Normalize both against the model's actual axis length.
             try:
                 expected = [self._evaluate(value, bindings) for value in record["args"]]
                 extent = shape[actual.args[1]]

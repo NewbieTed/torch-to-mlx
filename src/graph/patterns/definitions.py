@@ -12,6 +12,11 @@ import torch
 
 @dataclass(frozen=True)
 class Definition:
+    """Register a mathematical function with concrete and optional symbolic inputs.
+
+    Examples supply export's tensor ranks and dtypes. Symbolic dimensions retain
+    shape arithmetic, whose values are resolved from the model during matching.
+    """
     name: str
     function: Callable
     examples: tuple[torch.Tensor, ...]
@@ -19,6 +24,7 @@ class Definition:
 
 
 def rms_norm(x, weight, epsilon):
+    """Normalize each last-axis feature vector, then apply its learned scale."""
     squared = x.square()
     mean_square = squared.mean(dim=-1, keepdim=True)
     inverse_rms = torch.rsqrt(mean_square + epsilon)
@@ -27,40 +33,49 @@ def rms_norm(x, weight, epsilon):
 
 
 def swiglu(gate, up):
+    """Apply SiLU to the gate and multiply the corresponding up-projection values."""
     return torch.nn.functional.silu(gate) * up
 
 
 def rotary_half(x, cosines, sines):
+    """Describe half-vector RoPE rotation with externally computed angle tables."""
     half = x.shape[-1] // 2
     rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
     return x * cosines + rotated * sines
 
 
 def softcap_mask(scores, mask, cap):
+    """Bound scores smoothly before adding the attention mask."""
     return torch.tanh(scores / cap) * cap + mask
 
 
 def masked_attention(scores, mask, value):
+    """Describe the attention tail with an additive mask and last-axis softmax."""
     return torch.softmax(scores + mask, dim=-1) @ value
 
 
 def unmasked_attention(scores, value):
+    """Describe the attention tail when its visible keys need no explicit mask."""
     return torch.softmax(scores, dim=-1) @ value
 
 
 def query_key(query, key):
+    """Form attention scores by contracting query and key feature dimensions."""
     return query @ key.transpose(-1, -2)
 
 
 def score_multiply(scores, scale):
+    """Capture one multiplicative factor in a potentially longer scaling chain."""
     return scores * scale
 
 
 def score_divide(scores, scale):
+    """Capture one divisor while keeping its value available for validation."""
     return scores / scale
 
 
 def repeat_kv(source, query):
+    """Describe contiguous KV-head repetition using the query's head ratio."""
     batch, heads, length, width = source.shape
     groups = query.shape[1] // heads
     expanded = source.unsqueeze(2).expand(batch, heads, groups, length, width)
@@ -68,6 +83,9 @@ def repeat_kv(source, query):
 
 
 def definitions():
+    """Create the complete catalog used by each incremental build preflight."""
+    # Dimension bounds make tracing well-defined. Replacement checks and evaluated
+    # shape expressions determine which concrete model shapes can use each kernel.
     batch = torch.export.Dim("batch", min=1, max=16)
     length = torch.export.Dim("length", min=1, max=4096)
     width = torch.export.Dim("width", min=2, max=512)

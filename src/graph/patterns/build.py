@@ -16,16 +16,24 @@ from . import storage
 
 
 class _Module(torch.nn.Module):
+    """Present a plain pattern function through torch.export's module interface."""
+
     def __init__(self, function):
+        """Keep the original callable available to the exporter."""
         super().__init__()
         self.function = function
 
     def forward(self, *args):
+        """Execute the mathematical definition on the tracing inputs."""
         return self.function(*args)
 
 
 def _sources(function, seen=None):
-    """Track local helper functions and referenced immutable configuration transitively."""
+    """Fingerprint local helper source and referenced serializable configuration.
+
+    The visited set prevents cycles between helpers. PyTorch implementation
+    changes are tracked separately through its version in the build fingerprint.
+    """
     seen = set() if seen is None else seen
     if function in seen:
         return []
@@ -49,6 +57,7 @@ def _sources(function, seen=None):
 
 
 def _fingerprint(definition):
+    """Hash the pattern and shared tracing dependencies into its cache identity."""
     dependencies = (Path(__file__), Path(canonicalization.__file__), Path(storage.__file__),
                     Path(__file__).parent.parent / "rewrites" / "utils.py",
                     Path(__file__).parent.parent / "capture.py")
@@ -63,6 +72,7 @@ def _fingerprint(definition):
 
 
 def cache_directory():
+    """Resolve the explicit override or the platform's user cache directory."""
     override = os.environ.get("TORCH_TO_MLX_PATTERN_CACHE")
     if override:
         return Path(override).expanduser()
@@ -73,7 +83,12 @@ def cache_directory():
 
 
 def build_patterns(directory=None, definitions=None):
-    """Return a ready-to-use snapshot. Matching never traces or rebuilds patterns."""
+    """Prepare every registered pattern and return a ready-to-use snapshot.
+
+    Valid content-addressed files are loaded without being rewritten. Missing or
+    damaged entries are rebuilt here, before the optimizer receives the snapshot.
+    The manifest advances only after all requested patterns are ready.
+    """
     directory = cache_directory() if directory is None else Path(directory)
     definitions = catalog.definitions() if definitions is None else tuple(definitions)
     if len({definition.name for definition in definitions}) != len(definitions):
@@ -85,9 +100,12 @@ def build_patterns(directory=None, definitions=None):
         filename = f"{fingerprint}.json"
         path = directory / filename
         try:
+            # A valid cache hit skips torch.export and canonicalization entirely.
             graph = storage.load_graph(path, fingerprint)
             pattern = Pattern(graph)
         except (OSError, ValueError, KeyError, TypeError, IndexError):
+            # Export keeps declared symbolic dimensions as evaluable expressions
+            # in the pattern graph. Model captures can remain fixed-shape.
             shapes = None if definition.dynamic_shapes is None else {"args": definition.dynamic_shapes}
             program = capture(_Module(definition.function), definition.examples, dynamic_shapes=shapes)
             names = iter(inspect.signature(definition.function).parameters)
@@ -101,6 +119,7 @@ def build_patterns(directory=None, definitions=None):
         manifest["patterns"][definition.name] = {"fingerprint": fingerprint, "file": filename}
     manifest_path = directory / "manifest.json"
     content = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    # Preserve the manifest's timestamp on an unchanged incremental build.
     if not manifest_path.exists() or manifest_path.read_text() != content:
         storage.write_json(manifest_path, manifest)  # Publish only after every required pattern is ready.
     return patterns

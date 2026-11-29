@@ -26,6 +26,11 @@ class MlxForward:
         self, program, *, optimize_attention=True, optimize_transformer=True, prefix_index_input=None,
         optimize_bias=True, shared_parameters=None, patterns=None,
     ):
+        """Prepare the graph once and bind its constant tensors to MLX arrays.
+
+        A conversion session can supply shared_parameters and a prepared pattern
+        snapshot so its prefill and decode graphs reuse weights and build results.
+        """
         signature = program.graph_signature
         if program.range_constraints:
             raise UnsupportedGraphError("only fixed input shapes are supported")
@@ -35,6 +40,8 @@ class MlxForward:
         # Standalone callers run the same incremental preflight as a conversion session.
         if (optimize_transformer or optimize_attention) and patterns is None:
             patterns = build_patterns()
+        # Attention runs first while its score and softmax operations are still
+        # exposed. Transformer rewrites then handle the remaining computations.
         graph = canonicalize(program.graph)  # Normalize equivalent representations before matching any fusion.
         self.fused_attention_count = 0
         if optimize_attention:
@@ -53,6 +60,8 @@ class MlxForward:
         if optimize_transformer:
             graph, self.transformer_fusion_counts = fuse_transformer_ops(graph, patterns)  # Match prepared patterns.
         self.nodes = tuple(graph.nodes)
+        # Check coverage after fusion: a supported replacement can consume source
+        # operators that would otherwise need individual MLX implementations.
         unsupported = defaultdict(list)
         for node in self.nodes:
             if node.op == "call_function" and _lowering(node) is None:
@@ -69,6 +78,8 @@ class MlxForward:
         self.optimize_bias = optimize_bias
         placeholders = [node for node in self.nodes if node.op == "placeholder"]
         converted = {}
+        # Export lifts parameters and buffers into placeholders alongside user
+        # inputs. The signature identifies which placeholders are bound once.
         for node, spec in zip(placeholders, signature.input_specs, strict=True):
             if not isinstance(spec.arg, TensorArgument) or spec.arg.name != node.name:
                 raise UnsupportedGraphError(f"expected a tensor at placeholder {node.name}")
@@ -107,6 +118,11 @@ class MlxForward:
         }
 
     def __call__(self, *inputs):
+        """Replay the prepared nodes with concrete MLX inputs and return flat outputs.
+
+        Each call gets a fresh value table. Cache tensors enter and leave as
+        explicit values, while the bound model parameters are reused.
+        """
         if len(inputs) != len(self.inputs):
             raise ValueError(f"expected {len(self.inputs)} inputs, got {len(inputs)}")
         values = dict(self.bound)
@@ -120,6 +136,8 @@ class MlxForward:
                 raise ValueError(f"{node.name} must have shape {shape} and dtype {dtype}")
             values[node] = value
 
+        # FX nodes are in dependency order, so every referenced value is ready
+        # in this table before its consumer is visited. MLX evaluation stays lazy.
         for node in self.nodes:
             if node.op == "call_function":
                 args = map_arg(node.args, values.__getitem__)

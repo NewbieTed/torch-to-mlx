@@ -12,6 +12,8 @@ from torch.fx import Node
 
 
 FORMAT_VERSION = 2
+# Shape expressions are data interpreted through this explicit operator table.
+# Cached JSON never supplies executable Python or arbitrary callable names.
 SHAPE_OPERATORS = {
     "operator.floordiv": operator.floordiv, "operator.mul": operator.mul,
     "operator.add": operator.add, "operator.sub": operator.sub,
@@ -19,10 +21,12 @@ SHAPE_OPERATORS = {
 
 
 def digest(value):
+    """Hash a stable JSON representation for fingerprints and integrity checks."""
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def _argument(value):
+    """Encode node references, nested argument sequences, and scalar literals."""
     if isinstance(value, Node):
         return {"node": value.name}
     if isinstance(value, (tuple, list)):
@@ -33,6 +37,11 @@ def _argument(value):
 
 
 def encode_graph(graph, names):
+    """Serialize graph order and input names while retaining rank metadata.
+
+    Tensor operations form the structural pattern. Integer shape operations are
+    marked for evaluation against captured model inputs during matching.
+    """
     nodes = []
     for node in graph.nodes:
         record = {"name": node.name, "op": node.op}
@@ -59,10 +68,12 @@ def encode_graph(graph, names):
 
 
 def _argument_dict(values):
+    """Apply the argument encoding to a node's keyword arguments."""
     return {name: _argument(value) for name, value in values.items()}
 
 
 def write_json(path, value):
+    """Publish complete JSON using a temporary file on the destination filesystem."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -78,6 +89,10 @@ def write_json(path, value):
 
 
 def load_graph(path, fingerprint):
+    """Validate a cached entry before exposing its graph to the matcher.
+
+    Build preflight handles validation failures by rebuilding the affected entry.
+    """
     payload = json.loads(Path(path).read_text())
     if (
         payload["format"] != FORMAT_VERSION or payload["fingerprint"] != fingerprint

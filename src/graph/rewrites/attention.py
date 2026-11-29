@@ -8,6 +8,7 @@ from .utils import rewrite_graph, tensor_shape
 
 
 def fused_attention(query, key, value, scale, mask):
+    """Execute recognized eager attention with its fully masked-row semantics."""
     result = mx.fast.scaled_dot_product_attention(  # Fuse scores, masking, softmax, and value reduction.
         query, key, value, scale=scale, mask=mask,
     )
@@ -19,7 +20,12 @@ def fused_attention(query, key, value, scale, mask):
 
 
 def _select_attention(node, patterns, buffers):
-    """Check the shape requirements of a recognized attention computation."""
+    """Return fast-attention arguments only for compatible FP32 head layouts.
+
+    Pattern recognition supplies the mathematical structure. These checks verify
+    that grouped KV heads, feature widths, output shape, and mask broadcasting
+    satisfy this replacement's requirements.
+    """
     match = match_attention(node, patterns, buffers)
     if match is None:
         return None
@@ -40,6 +46,8 @@ def _select_attention(node, patterns, buffers):
     ):
         return None
     if mask is not None:
+        # Attention scores have [batch, query_heads, query_tokens, key_tokens]
+        # axes. Each supplied mask extent must broadcast to the corresponding axis.
         mask_shape = tensor_shape(mask)
         score_shape = (batch, heads, queries, keys)
         if not mask_shape or len(mask_shape) > 4 or any(
@@ -50,11 +58,16 @@ def _select_attention(node, patterns, buffers):
 
 
 def fuse_attention(graph, patterns, constant_buffers=None):
-    """Return a rewritten graph and the number of substituted attention sites."""
+    """Apply attention selection and return the rewritten graph and site count.
+
+    Captured constant buffers can prove a mask is exactly causal. Runtime masks
+    keep their supplied values because they may encode additional restrictions.
+    """
     buffers = {} if constant_buffers is None else constant_buffers
     causal = {}
 
     def match_causal(node):
+        """Choose implicit causal masking only after verifying the captured mask."""
         matched = _select_attention(node, patterns, buffers)
         if matched is None:
             return None
@@ -62,6 +75,7 @@ def fuse_attention(graph, patterns, constant_buffers=None):
         if mask is not None and mask.name in buffers and tensor_shape(query)[-2] == tensor_shape(key)[-2]:
             # Check a captured constant once. A runtime mask may encode arbitrary restrictions.
             if mask.name not in causal:
+                # Cache the proof when several attention layers share this buffer.
                 tensor = buffers[mask.name]
                 shape = tuple(tensor.shape)
                 causal[mask.name] = (
