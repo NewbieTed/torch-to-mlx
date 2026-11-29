@@ -4,14 +4,29 @@ Input boundaries capture model values. Internal nodes preserve operator identity
 literal arguments, shared dependencies, and evaluation order.
 """
 
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from typing import cast
+
 import torch
 from torch.fx import Node
 
 from ..rewrites.utils import tensor_shape
+from ..types import (
+    ArgumentPairs,
+    Bindings,
+    FxValue,
+    NodeReference,
+    PatternArgument,
+    PatternGraph,
+    PatternMatch,
+    PatternRecord,
+)
 from .storage import SHAPE_OPERATORS
 
 
-def _same_value(left, right):
+def _same_value(left: FxValue, right: FxValue) -> bool:
     """Compare graph dependencies by identity and scalar constants by value."""
     if isinstance(left, Node) or isinstance(right, Node):
         return left is right
@@ -28,18 +43,18 @@ class Pattern:
     and tensor-operation nodes identify the model computation being replaced.
     """
 
-    def __init__(self, graph):
+    def __init__(self, graph: PatternGraph) -> None:
         """Index a single-output template and separate tensor work from shape math."""
         self.nodes = {node["name"]: node for node in graph}
         self.operations = [node for node in graph if node["op"] == "call_function" and not node.get("expression")]
         outputs = graph[-1]["args"][0]
         if not isinstance(outputs, list) or len(outputs) != 1:
             raise ValueError("patterns must return one tensor")
-        self.output = outputs[0]
+        self.output = cast(NodeReference, outputs[0])
         if self.nodes[self.output["node"]]["op"] != "call_function":
             raise ValueError("a pattern output must be an operator")
 
-    def match(self, node, *, inputs=None):
+    def match(self, node: FxValue, *, inputs: Mapping[str, FxValue] | None = None) -> PatternMatch | None:
         """Return captured inputs and consumer-first matched nodes, or None.
 
         Optional inputs prebind known values when composing subpatterns. For
@@ -57,11 +72,11 @@ class Pattern:
             }
             # Reverse dependency order lets graph cleanup remove consumers before
             # their inputs. Shape arithmetic has no model nodes to remove.
-            matched = tuple(bindings[record["name"]] for record in reversed(self.operations))
+            matched = tuple(cast(Node, bindings[record["name"]]) for record in reversed(self.operations))
             return values, matched
         return None
 
-    def _evaluate(self, value, bindings):
+    def _evaluate(self, value: PatternArgument, bindings: Bindings) -> FxValue:
         """Resolve a literal, bound node, or whitelisted integer shape expression."""
         if isinstance(value, list):
             return [self._evaluate(item, bindings) for item in value]
@@ -76,13 +91,13 @@ class Pattern:
             shape = tensor_shape(args[0])
             if not shape:
                 raise ValueError("shape expressions require a static FP32 tensor")
-            source = self.nodes[record["args"][0]["node"]]
+            source = self.nodes[cast(NodeReference, record["args"][0])["node"]]
             # Interpret axes from the end so equivalent dimensions survive a
             # different model rank, just as last-axis reduction matching does.
-            return shape[args[1] % source["rank"] - source["rank"]]
-        return SHAPE_OPERATORS[record["target"]](*args)
+            return shape[cast(int, args[1]) % source["rank"] - source["rank"]]
+        return SHAPE_OPERATORS[record["target"]](*cast(list[int], args))
 
-    def _value(self, expected, actual, bindings):
+    def _value(self, expected: PatternArgument, actual: FxValue, bindings: Bindings) -> Iterator[Bindings]:
         """Yield consistent bindings while recursively matching one argument.
 
         Generators retain alternatives until all downstream requirements pass.
@@ -114,13 +129,13 @@ class Pattern:
                 return
             if actual.kwargs.keys() != record["kwargs"].keys() or len(actual.args) != len(record["args"]):
                 return
-            choices = [actual.args]
+            choices = [cast(tuple[FxValue, ...], actual.args)]
             if record["target"] in {"aten.add.Tensor", "aten.mul.Tensor"} and not actual.kwargs:
-                choices.append(actual.args[::-1])
+                choices.append(cast(tuple[FxValue, ...], actual.args[::-1]))
             for arguments in choices:
                 # Bind tensor inputs before evaluating shape-dependent arguments.
                 pairs = list(zip(record["args"], arguments, strict=True))
-                pairs.extend((record["kwargs"][key], actual.kwargs[key]) for key in actual.kwargs)
+                pairs.extend((record["kwargs"][key], cast(FxValue, actual.kwargs[key])) for key in actual.kwargs)
                 for result in self._arguments(record, actual, pairs, {**bindings, name: actual}):
                     yield result
             return
@@ -131,7 +146,7 @@ class Pattern:
         if _same_value(expected, actual):
             yield bindings
 
-    def _pairs(self, pairs, bindings):
+    def _pairs(self, pairs: ArgumentPairs, bindings: Bindings) -> Iterator[Bindings]:
         """Combine child matches while carrying their shared-input constraints."""
         if not pairs:
             yield bindings
@@ -140,7 +155,13 @@ class Pattern:
         for result in self._value(expected, actual, bindings):
             yield from self._pairs(pairs[1:], result)
 
-    def _arguments(self, record, actual, pairs, bindings):
+    def _arguments(
+        self,
+        record: PatternRecord,
+        actual: Node,
+        pairs: ArgumentPairs,
+        bindings: Bindings,
+    ) -> Iterator[Bindings]:
         """Bind the first input before comparing dependent axes, sizes, or slices."""
         for current in self._value(*pairs[0], bindings):
             remaining = list(pairs)
@@ -150,7 +171,13 @@ class Pattern:
                     continue
             yield from self._pairs(remaining, current)
 
-    def _shape_arguments(self, record, actual, pairs, bindings):
+    def _shape_arguments(
+        self,
+        record: PatternRecord,
+        actual: Node,
+        pairs: ArgumentPairs,
+        bindings: Bindings,
+    ) -> bool:
         """Compare shape-sensitive arguments semantically and mark accepted pairs.
 
         Replacing a checked pair with (None, None) lets the remaining generic
@@ -166,15 +193,15 @@ class Pattern:
             # Swapping axes a and b is the same operation as swapping b and a.
             if not shape or rank is None:
                 return False
-            expected = record["args"][1:]
-            observed = actual.args[1:]
-            if not all(type(axis) is int and -len(shape) <= axis < len(shape) for axis in observed):
+            transpose_expected = cast(list[int], record["args"][1:])
+            transpose_observed = cast(tuple[int, ...], actual.args[1:])
+            if not all(type(axis) is int and -len(shape) <= axis < len(shape) for axis in transpose_observed):
                 return False
-            if {axis % rank - rank for axis in expected} != {axis % len(shape) - len(shape) for axis in observed}:
+            if {axis % rank - rank for axis in transpose_expected} != {axis % len(shape) - len(shape) for axis in transpose_observed}:
                 return False
             pairs[1:3] = [(None, None), (None, None)]
             return True
-        schema = actual.target._schema.arguments
+        schema = cast(torch._ops.OpOverload, actual.target)._schema.arguments
         for index, argument in enumerate(schema[:len(record["args"])]):
             expected, observed = pairs[index]
             if argument.name in {"dim", "dim0", "dim1"} and rank is not None:
@@ -182,8 +209,8 @@ class Pattern:
                     return False
                 # Inserting an axis permits one more position than indexing an axis.
                 extra = int(record["target"] == "aten.unsqueeze.default")
-                expected_axes = expected if isinstance(expected, list) else [expected]
-                observed_axes = observed if isinstance(observed, (list, tuple)) else [observed]
+                expected_axes = cast(list[int], expected if isinstance(expected, list) else [expected])
+                observed_axes = cast(list[int] | tuple[int, ...], observed if isinstance(observed, (list, tuple)) else [observed])
                 if not all(type(axis) is int and -(rank + extra) <= axis < rank + extra for axis in expected_axes):
                     return False
                 if not all(type(axis) is int and -(len(shape) + extra) <= axis < len(shape) + extra for axis in observed_axes):
@@ -204,9 +231,9 @@ class Pattern:
             # Open ends, explicit ends, and negative bounds can select the same
             # interval. Normalize both against the model's actual axis length.
             try:
-                expected = [self._evaluate(value, bindings) for value in record["args"]]
-                extent = shape[actual.args[1]]
-                left = slice(*expected[2:]).indices(extent)
+                bounds = [cast(int | None, self._evaluate(value, bindings)) for value in record["args"][2:]]
+                extent = cast(tuple[int, ...], shape)[cast(int, actual.args[1])]
+                left = slice(*bounds).indices(extent)
                 right = slice(*actual.args[2:]).indices(extent)
             except (KeyError, ValueError, IndexError, ZeroDivisionError):
                 return False

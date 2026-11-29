@@ -4,9 +4,13 @@ Keep evaluation order and precision-changing casts intact. This pass operates
 on a copy so the original exported program remains a usable PyTorch reference.
 """
 
+from __future__ import annotations
+
 from copy import deepcopy
+from typing import cast
 
 import torch
+from torch.fx import Graph, Node
 
 from .rewrites.utils import tensor_shape
 
@@ -22,7 +26,7 @@ _NORMALIZED_OPS = {
 }
 
 
-def _arguments(node):
+def _arguments(node: Node) -> None:
     """Put named positional arguments in schema order and omit default options.
 
     Nondefault keyword-only options remain visible to the matcher, which can
@@ -30,7 +34,7 @@ def _arguments(node):
     """
     positional = list(node.args)
     keywords = dict(node.kwargs)
-    schema = node.target._schema.arguments
+    schema = cast(torch._ops.OpOverload, node.target)._schema.arguments
     for index, argument in enumerate(schema):
         if argument.kwarg_only:
             if argument.name in keywords and argument.has_default_value():
@@ -57,7 +61,7 @@ def _arguments(node):
     node.args, node.kwargs = tuple(positional), keywords
 
 
-def canonicalize(graph):
+def canonicalize(graph: Graph) -> Graph:
     """Return a normalized copy while retaining value semantics and arithmetic order.
 
     Shape and dtype metadata prove the FP32-specific equivalences below. The

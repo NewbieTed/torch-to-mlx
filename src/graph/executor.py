@@ -1,17 +1,22 @@
 """Bind an exported PyTorch graph and replay it on the MLX backend."""
 
+from __future__ import annotations
+
 from collections import defaultdict
+from collections.abc import Callable, MutableMapping
+from typing import cast
 
 import mlx.core as mx
 import torch
 from torch.export.graph_signature import InputKind, OutputKind, TensorArgument
-from torch.fx import map_arg
+from torch.fx import Node, map_arg
 
 from .canonicalize import canonicalize
-from .patterns import build_patterns
 from .operators import DTYPES, UnsupportedGraphError, _linear, _linear_unfused, _lowering, _prefix_select
+from .patterns import build_patterns
 from .rewrites.attention import fuse_attention, fused_attention
 from .rewrites.transformer import fuse_transformer_ops
+from .types import FusionCounts, LoweredValue, Lowering, PatternSet, Shape
 
 
 class MlxForward:
@@ -23,9 +28,16 @@ class MlxForward:
     """
 
     def __init__(
-        self, program, *, optimize_attention=True, optimize_transformer=True, prefix_index_input=None,
-        optimize_bias=True, shared_parameters=None, patterns=None,
-    ):
+        self,
+        program: torch.export.ExportedProgram,
+        *,
+        optimize_attention: bool = True,
+        optimize_transformer: bool = True,
+        prefix_index_input: int | None = None,
+        optimize_bias: bool = True,
+        shared_parameters: MutableMapping[torch.Tensor, mx.array] | None = None,
+        patterns: PatternSet | None = None,
+    ) -> None:
         """Prepare the graph once and bind its constant tensors to MLX arrays.
 
         A conversion session can supply shared_parameters and a prepared pattern
@@ -52,14 +64,14 @@ class MlxForward:
                 for spec in signature.input_specs
                 if spec.kind in (InputKind.BUFFER, InputKind.CONSTANT_TENSOR)
             }
-            graph, self.fused_attention_count = fuse_attention(graph, patterns, buffers)  # Fuse proven attention patterns.
+            graph, self.fused_attention_count = fuse_attention(graph, cast(PatternSet, patterns), buffers)  # Fuse proven attention patterns.
         self.causal_attention_count = sum(
             node.target is fused_attention and node.args[-1] == "causal" for node in graph.nodes
         )
-        self.transformer_fusion_counts = {}
+        self.transformer_fusion_counts: FusionCounts = {}
         if optimize_transformer:
-            graph, self.transformer_fusion_counts = fuse_transformer_ops(graph, patterns)  # Match prepared patterns.
-        self.nodes = tuple(graph.nodes)
+            graph, self.transformer_fusion_counts = fuse_transformer_ops(graph, cast(PatternSet, patterns))  # Match prepared patterns.
+        self.nodes: tuple[Node, ...] = tuple(graph.nodes)
         # Check coverage after fusion: a supported replacement can consume source
         # operators that would otherwise need individual MLX implementations.
         unsupported = defaultdict(list)
@@ -72,12 +84,12 @@ class MlxForward:
             details = ", ".join(f"{op}: {', '.join(names[:3])}" for op, names in unsupported.items())
             raise UnsupportedGraphError(f"missing lowerings ({details})")
 
-        self.bound = {}
-        self.inputs = []
+        self.bound: dict[Node, mx.array] = {}
+        self.inputs: list[tuple[Node, Shape, mx.Dtype]] = []
         self.prefix_index_input = prefix_index_input
         self.optimize_bias = optimize_bias
         placeholders = [node for node in self.nodes if node.op == "placeholder"]
-        converted = {}
+        converted: dict[torch.Tensor, mx.array] = {}
         # Export lifts parameters and buffers into placeholders alongside user
         # inputs. The signature identifies which placeholders are bound once.
         for node, spec in zip(placeholders, signature.input_specs, strict=True):
@@ -117,7 +129,7 @@ class MlxForward:
             and not node.kwargs and len(node.args) == 3 and node.args[2] is prefix
         }
 
-    def __call__(self, *inputs):
+    def __call__(self, *inputs: mx.array) -> tuple[LoweredValue, ...]:
         """Replay the prepared nodes with concrete MLX inputs and return flat outputs.
 
         Each call gets a fresh value table. Cache tensors enter and leave as
@@ -125,7 +137,10 @@ class MlxForward:
         """
         if len(inputs) != len(self.inputs):
             raise ValueError(f"expected {len(self.inputs)} inputs, got {len(inputs)}")
-        values = dict(self.bound)
+        values: dict[Node, LoweredValue] = dict(self.bound)
+        # FX's public annotations describe PyTorch arguments. This traversal
+        # substitutes MLX values while retaining the same nested containers.
+        resolve = cast(Callable[..., LoweredValue], map_arg)
         for slot, ((node, shape, dtype), value) in enumerate(zip(self.inputs, inputs, strict=True)):
             # Prefix length may change while tracing each fixed decode entry.
             shape_ok = (
@@ -140,17 +155,17 @@ class MlxForward:
         # in this table before its consumer is visited. MLX evaluation stays lazy.
         for node in self.nodes:
             if node.op == "call_function":
-                args = map_arg(node.args, values.__getitem__)
-                kwargs = map_arg(node.kwargs, values.__getitem__)
+                args = cast(tuple[LoweredValue, ...], resolve(node.args, values.__getitem__))
+                kwargs = cast(dict[str, LoweredValue], resolve(node.kwargs, values.__getitem__))
                 try:
-                    implementation = (  # Swap only proven prefix gathers for slices.
+                    implementation = cast(Lowering, (  # Swap only proven prefix gathers for slices.
                         _prefix_select if node in self.prefix_selects else _lowering(node)
-                    )
+                    ))
                     if implementation is _linear and not self.optimize_bias:
                         implementation = _linear_unfused  # Restore a separate bias add for comparisons.
                     values[node] = implementation(*args, **kwargs)
                 except (UnsupportedGraphError, TypeError, KeyError, ValueError) as error:
                     raise UnsupportedGraphError(f"{node.name} ({node.target}): {error}") from error
             elif node.op == "output":
-                return map_arg(node.args[0], values.__getitem__)
+                return cast(tuple[LoweredValue, ...], resolve(node.args[0], values.__getitem__))
         raise UnsupportedGraphError("graph has no output")

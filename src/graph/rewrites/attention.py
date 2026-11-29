@@ -1,13 +1,25 @@
 """Validate recognized attention and select the MLX fast replacement."""
 
+from __future__ import annotations
+
+from typing import Literal, cast
+
 import mlx.core as mx
 import torch
+from torch.fx import Graph, Node
 
 from ..patterns.attention import match_attention
+from ..types import AttentionRewriteMatch, ConstantBuffers, PatternSet, RewriteMatch, Shape
 from .utils import rewrite_graph, tensor_shape
 
 
-def fused_attention(query, key, value, scale, mask):
+def fused_attention(
+    query: mx.array,
+    key: mx.array,
+    value: mx.array,
+    scale: float,
+    mask: mx.array | Literal['causal'] | None,
+) -> mx.array:
     """Execute recognized eager attention with its fully masked-row semantics."""
     result = mx.fast.scaled_dot_product_attention(  # Fuse scores, masking, softmax, and value reduction.
         query, key, value, scale=scale, mask=mask,
@@ -19,7 +31,7 @@ def fused_attention(query, key, value, scale, mask):
     return result
 
 
-def _select_attention(node, patterns, buffers):
+def _select_attention(node: Node, patterns: PatternSet, buffers: ConstantBuffers) -> AttentionRewriteMatch | None:
     """Return fast-attention arguments only for compatible FP32 head layouts.
 
     Pattern recognition supplies the mathematical structure. These checks verify
@@ -36,6 +48,7 @@ def _select_attention(node, patterns, buffers):
     q, k, v = map(tensor_shape, (query, key, value))
     if any(shape is None or len(shape) != 4 for shape in (q, k, v)):
         return None
+    q, k, v = cast(tuple[Shape, Shape, Shape], (q, k, v))
     batch, heads, queries, width = q
     _, kv_heads, keys, _ = k
     if (
@@ -57,7 +70,11 @@ def _select_attention(node, patterns, buffers):
     return (query, key, value, float(scale), mask), matched
 
 
-def fuse_attention(graph, patterns, constant_buffers=None):
+def fuse_attention(
+    graph: Graph,
+    patterns: PatternSet,
+    constant_buffers: ConstantBuffers | None = None,
+) -> tuple[Graph, int]:
     """Apply attention selection and return the rewritten graph and site count.
 
     Captured constant buffers can prove a mask is exactly causal. Runtime masks
@@ -66,13 +83,14 @@ def fuse_attention(graph, patterns, constant_buffers=None):
     buffers = {} if constant_buffers is None else constant_buffers
     causal = {}
 
-    def match_causal(node):
+    def match_causal(node: Node) -> RewriteMatch | None:
         """Choose implicit causal masking only after verifying the captured mask."""
         matched = _select_attention(node, patterns, buffers)
         if matched is None:
             return None
         (query, key, value, scale, mask), removed = matched
-        if mask is not None and mask.name in buffers and tensor_shape(query)[-2] == tensor_shape(key)[-2]:
+        query_shape, key_shape = cast(Shape, tensor_shape(query)), cast(Shape, tensor_shape(key))
+        if mask is not None and mask.name in buffers and query_shape[-2] == key_shape[-2]:
             # Check a captured constant once. A runtime mask may encode arbitrary restrictions.
             if mask.name not in causal:
                 # Cache the proof when several attention layers share this buffer.
@@ -83,8 +101,8 @@ def fuse_attention(graph, patterns, constant_buffers=None):
                     and all(dim == 1 for dim in shape[:-2]) and shape[-2] == shape[-1]
                     and torch.equal(tensor, torch.full_like(tensor, -torch.inf).triu(1))
                 )
-            if causal[mask.name] and tensor_shape(mask)[-2:] == (
-                tensor_shape(query)[-2], tensor_shape(key)[-2]
+            if causal[mask.name] and cast(Shape, tensor_shape(mask))[-2:] == (
+                query_shape[-2], key_shape[-2]
             ):
                 return (query, key, value, scale, "causal"), removed  # Replace the verified dense mask.
         return matched

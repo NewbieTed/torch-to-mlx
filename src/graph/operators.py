@@ -1,18 +1,24 @@
 """Operator mappings for PyTorch graphs lowered to MLX."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
 from functools import partial
 from math import prod
 from operator import add, getitem, mul, neg, pow
+from typing import Literal, Unpack, cast
 
 import mlx.core as mx
 import mlx.nn as nn
 import torch
+from torch.fx import Node
 
 from .rewrites.attention import fused_attention
 from .rewrites.transformer import TRANSFORMER_RULES
+from .types import AllocationOptions, LoweredValue, Lowering, MlxOperand, NumericScalar
 
 
-DTYPES = {
+DTYPES: dict[torch.dtype, mx.Dtype] = {
     torch.float32: mx.float32,
     torch.int64: mx.int64,
     torch.int32: mx.int32,
@@ -24,19 +30,19 @@ class UnsupportedGraphError(ValueError):
     """The graph uses behavior this executor cannot preserve."""
 
 
-def _linear(x, weight, bias=None):
+def _linear(x: mx.array, weight: mx.array, bias: mx.array | None = None) -> mx.array:
     """Apply PyTorch linear weights stored as [output_features, input_features]."""
     w = mx.swapaxes(weight, -1, -2)  # PyTorch stores weights as [out, in].
     return mx.matmul(x, w) if bias is None else mx.addmm(bias, x, w)  # Fuse the bias into the matmul.
 
 
-def _linear_unfused(x, weight, bias=None):
+def _linear_unfused(x: mx.array, weight: mx.array, bias: mx.array | None = None) -> mx.array:
     """Keep the separate bias addition for benchmark comparisons."""
     result = mx.matmul(x, mx.swapaxes(weight, -1, -2))
     return result if bias is None else result + bias
 
 
-def _addmm(bias, mat1, mat2, *, beta=1, alpha=1):
+def _addmm(bias: mx.array, mat1: mx.array, mat2: mx.array, *, beta: float = 1, alpha: float = 1) -> mx.array:
     """Preserve scaled bias/product semantics, including ignored bias at beta=0."""
     if beta == 0:
         # PyTorch ignores the bias entirely at beta=0, including any NaNs or infinities.
@@ -45,7 +51,14 @@ def _addmm(bias, mat1, mat2, *, beta=1, alpha=1):
     return mx.addmm(bias, mat1, mat2, alpha=alpha, beta=beta)  # Fuse the scaled bias and product.
 
 
-def _layer_norm(x, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_enable=True):
+def _layer_norm(
+    x: mx.array,
+    normalized_shape: Sequence[int],
+    weight: mx.array | None = None,
+    bias: mx.array | None = None,
+    eps: float = 1e-05,
+    cudnn_enable: bool = True,
+) -> mx.array:
     """Normalize trailing axes, flattening them for MLX's last-axis primitive."""
     shape = tuple(normalized_shape)
     if not shape or x.shape[-len(shape):] != shape:
@@ -63,7 +76,7 @@ def _layer_norm(x, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_ena
     return mx.fast.layer_norm(flattened, flat_weight, flat_bias, eps).reshape(x.shape)
 
 
-def _gelu(x, *, approximate="none"):
+def _gelu(x: mx.array, *, approximate: Literal['none', 'tanh'] = 'none') -> mx.array:
     """Choose the MLX GELU formula matching the captured approximation mode."""
     if approximate == "none":
         return nn.gelu(x)  # Use MLX's error-function GELU for the exact PyTorch variant.
@@ -72,13 +85,19 @@ def _gelu(x, *, approximate="none"):
     raise UnsupportedGraphError(f"unsupported GELU approximation: {approximate}")
 
 
-def _embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=False):
+def _embedding(
+    weight: mx.array,
+    indices: mx.array,
+    padding_idx: int = -1,
+    scale_grad_by_freq: bool = False,
+    sparse: bool = False,
+) -> mx.array:
     """Look up token rows in the embedding table."""
     # These options affect gradients only. Embedding forward is row selection.
     return mx.take(weight, indices, axis=0)  # Gather one embedding row per token.
 
 
-def _slice(x, dim=0, start=None, end=None, step=1):
+def _slice(x: mx.array, dim: int = 0, start: int | None = None, end: int | None = None, step: int = 1) -> mx.array:
     """Normalize Python slice bounds before applying them to an MLX tensor."""
     if step <= 0:
         raise UnsupportedGraphError("slice step must be positive")
@@ -91,7 +110,7 @@ def _slice(x, dim=0, start=None, end=None, step=1):
     return x[tuple(indices)]  # Lower the normalized ATen bounds to MLX indexing.
 
 
-def _expand(x, size, *, implicit=False):
+def _expand(x: mx.array, size: Sequence[int], *, implicit: bool = False) -> mx.array:
     """Resolve retained -1 extents and broadcast to the requested shape."""
     leading = len(size) - x.ndim
     if leading < 0 or -1 in size[:leading]:
@@ -100,12 +119,12 @@ def _expand(x, size, *, implicit=False):
     return mx.broadcast_to(x, tuple(shape))  # Resolve PyTorch's -1 extents before broadcasting.
 
 
-def _split_at(x, boundaries, dim):
+def _split_at(x: mx.array, boundaries: Sequence[int], dim: int) -> tuple[mx.array, ...]:
     """Return tuple outputs, preserving repeated boundaries and empty pieces."""
     return tuple(mx.split(x, boundaries, axis=dim)) if boundaries else (x,)
 
 
-def _split(x, split_size, dim=0):
+def _split(x: mx.array, split_size: int, dim: int = 0) -> tuple[mx.array, ...]:
     """Split by width while allowing a shorter final piece."""
     length = x.shape[dim]
     if split_size < 0 or (split_size == 0 and length != 0):
@@ -114,7 +133,7 @@ def _split(x, split_size, dim=0):
     return _split_at(x, boundaries, dim)  # A short final piece is valid in PyTorch.
 
 
-def _split_sizes(x, split_sizes, dim=0):
+def _split_sizes(x: mx.array, split_sizes: Sequence[int], dim: int = 0) -> tuple[mx.array, ...]:
     """Validate explicit lengths before translating them into split boundaries."""
     if any(size < 0 for size in split_sizes) or sum(split_sizes) != x.shape[dim]:
         raise UnsupportedGraphError("split sizes must be nonnegative and sum to the axis length")
@@ -128,7 +147,7 @@ def _split_sizes(x, split_sizes, dim=0):
     return _split_at(x, boundaries, dim)  # Repeated boundaries preserve zero-length pieces.
 
 
-def _chunk(x, chunks, dim=0):
+def _chunk(x: mx.array, chunks: int, dim: int = 0) -> tuple[mx.array, ...]:
     """Derive PyTorch's chunk width, which can yield fewer outputs than requested."""
     if chunks <= 0:
         raise UnsupportedGraphError("chunk count must be positive")
@@ -139,14 +158,14 @@ def _chunk(x, chunks, dim=0):
     return _split(x, size, dim)  # PyTorch may return fewer than the requested number of chunks.
 
 
-def _tuple_getitem(values, index):
+def _tuple_getitem(values: Sequence[LoweredValue], index: int) -> LoweredValue:
     """Unpack a multi-output graph value using a captured integer index."""
     if not isinstance(values, (tuple, list)) or type(index) is not int:
         raise UnsupportedGraphError("getitem requires a tuple or list and a static integer index")
     return values[index]  # Select a prior graph output without launching a GPU kernel.
 
 
-def _source_options(layout, device, pin_memory):
+def _source_options(layout: torch.layout | None, device: torch.device | None, pin_memory: bool | None) -> None:
     """Validate the source CPU layout/device options before MLX replay."""
     if layout not in (None, torch.strided) or device not in (None, torch.device("cpu")):
         raise UnsupportedGraphError(f"unsupported source layout or device: {layout}, {device}")
@@ -154,12 +173,20 @@ def _source_options(layout, device, pin_memory):
         raise UnsupportedGraphError("pinned host memory is unsupported")
 
 
-def _arange(end, **options):
+def _arange(end: int | float, **options: Unpack[AllocationOptions]) -> mx.array:
     """Supply the default start for the one-bound range overload."""
     return _arange_start(0, end, **options)
 
 
-def _arange_start(start, end, *, dtype=None, layout=None, device=None, pin_memory=None):
+def _arange_start(
+    start: int | float,
+    end: int | float,
+    *,
+    dtype: torch.dtype | None = None,
+    layout: torch.layout | None = None,
+    device: torch.device | None = None,
+    pin_memory: bool | None = None,
+) -> mx.array:
     """Preserve integer versus floating default dtype inference for ranges."""
     _source_options(layout, device, pin_memory)
     if dtype is None:
@@ -167,36 +194,75 @@ def _arange_start(start, end, *, dtype=None, layout=None, device=None, pin_memor
     return mx.arange(start, end, dtype=DTYPES[dtype])  # Use the source dtype, including its inferred default.
 
 
-def _full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=None):
+def _full(
+    size: Sequence[int],
+    fill_value: NumericScalar,
+    *,
+    dtype: torch.dtype | None = None,
+    layout: torch.layout | None = None,
+    device: torch.device | None = None,
+    pin_memory: bool | None = None,
+) -> mx.array:
     """Allocate a filled tensor with the captured or inferred PyTorch dtype."""
     _source_options(layout, device, pin_memory)
     if dtype is None:
         dtype = {bool: torch.bool, int: torch.int64, float: torch.float32}.get(type(fill_value))
-    mlx_dtype = DTYPES[dtype]
+    mlx_dtype = DTYPES[cast(torch.dtype, dtype)]
     fill = mx.array(fill_value, dtype=mlx_dtype)  # Keep large integer fills at the requested width.
     return mx.full(tuple(size), fill, dtype=mlx_dtype)
 
 
-def _new_ones(x, size, *, dtype=None, layout=None, device=None, pin_memory=None):
+def _new_ones(
+    x: mx.array,
+    size: Sequence[int],
+    *,
+    dtype: torch.dtype | None = None,
+    layout: torch.layout | None = None,
+    device: torch.device | None = None,
+    pin_memory: bool | None = None,
+) -> mx.array:
     """Allocate ones with the source tensor's dtype unless explicitly overridden."""
     _source_options(layout, device, pin_memory)
     return mx.ones(tuple(size), dtype=x.dtype if dtype is None else DTYPES[dtype])  # Inherit the source dtype.
 
 
-def _cast(x, dtype=None, non_blocking=False, copy=False, memory_format=None, *,
-          layout=None, device=None, pin_memory=None):
+def _cast(
+    x: mx.array,
+    dtype: torch.dtype | None = None,
+    non_blocking: bool = False,
+    copy: bool = False,
+    memory_format: torch.memory_format | None = None,
+    *,
+    layout: torch.layout | None = None,
+    device: torch.device | None = None,
+    pin_memory: bool | None = None,
+) -> mx.array:
     """Apply a supported dtype conversion after checking source allocation options."""
     _source_options(layout, device, pin_memory)
     return x if dtype is None else x.astype(DTYPES[dtype])  # Source device options were validated above.
 
 
-def _to_device(x, device, dtype, non_blocking=False, copy=False, memory_format=None):
+def _to_device(
+    x: mx.array,
+    device: torch.device,
+    dtype: torch.dtype,
+    non_blocking: bool = False,
+    copy: bool = False,
+    memory_format: torch.memory_format | None = None,
+) -> mx.array:
     """Translate a captured source-device cast into the MLX dtype conversion."""
     # The captured CPU device describes the source graph. Replay still uses the active MLX device.
     return _cast(x, dtype, non_blocking, copy, memory_format, device=device)
 
 
-def _assert_metadata(x, size=None, stride=None, dtype=None, device=None, layout=None):
+def _assert_metadata(
+    x: mx.array,
+    size: Sequence[int] | None = None,
+    stride: Sequence[int] | None = None,
+    dtype: torch.dtype | None = None,
+    device: torch.device | None = None,
+    layout: torch.layout | None = None,
+) -> None:
     """Verify captured shape/dtype assumptions and reject explicit stride checks."""
     _source_options(layout, device, None)
     if size is not None and tuple(size) != x.shape:
@@ -207,41 +273,53 @@ def _assert_metadata(x, size=None, stride=None, dtype=None, device=None, layout=
         raise UnsupportedGraphError("explicit stride assertions are unsupported")
 
 
-def _dropout(x, p, train):
+def _dropout(x: mx.array, p: float, train: bool) -> mx.array:
     """Preserve evaluation-mode values and reject stochastic training dropout."""
     if train:
         raise UnsupportedGraphError("training dropout is unsupported")
     return x  # Evaluation-mode dropout is an identity.
 
 
-def _add(x, y, *, alpha=1):
+def _add(x: mx.array, y: MlxOperand, *, alpha: float = 1) -> mx.array:
     """Apply PyTorch's optional alpha to the second operand before addition."""
     return add(x, y if alpha == 1 else y * alpha)
 
 
-def _sub(x, y, *, alpha=1, dtype):
+def _sub(x: mx.array, y: MlxOperand, *, alpha: float = 1, dtype: mx.Dtype) -> mx.array:
     """Subtract in the export's result dtype to preserve scalar promotion."""
     # Promote both operands before applying alpha so a narrower integer does not overflow early.
     x, y = mx.array(x, dtype=dtype), mx.array(y, dtype=dtype)
     return mx.subtract(x, y if alpha == 1 else y * alpha)
 
 
-def _mean(x, dim, keepdim=False, *, dtype=None):
+def _mean(
+    x: mx.array,
+    dim: Sequence[int] | None,
+    keepdim: bool = False,
+    *,
+    dtype: torch.dtype | None = None,
+) -> mx.array:
     """Apply the requested dtype before reducing the specified axes."""
     return mx.mean(_cast(x, dtype), axis=tuple(dim) if dim else None, keepdims=keepdim)  # Cast before reducing.
 
 
-def _diff(x, n=1, dim=-1, prepend=None, append=None):
+def _diff(
+    x: mx.array,
+    n: int = 1,
+    dim: int = -1,
+    prepend: mx.array | None = None,
+    append: mx.array | None = None,
+) -> mx.array:
     """Include optional endpoint tensors before taking adjacent differences."""
     if n == 0:
         return x  # PyTorch ignores the optional endpoints for zero differences.
     if prepend is not None or append is not None:
         parts = (part for part in (prepend, x, append) if part is not None)
-        x = mx.concatenate(tuple(parts), axis=dim)  # Include endpoints before taking differences.
+        x = mx.concatenate(list(parts), axis=dim)  # Include endpoints before taking differences.
     return mx.diff(x, n=n, axis=dim)
 
 
-def _cumsum(x, dim, *, dtype=None):
+def _cumsum(x: mx.array, dim: int, *, dtype: torch.dtype | None = None) -> mx.array:
     """Preserve PyTorch's default int64 accumulation for integral inputs."""
     if dtype is None and x.dtype in (mx.bool_, mx.int32, mx.int64):
         dtype = torch.int64  # PyTorch accumulates integer and boolean inputs in int64 by default.
@@ -249,19 +327,28 @@ def _cumsum(x, dim, *, dtype=None):
     return x if x.ndim == 0 else mx.cumsum(x, axis=dim)  # A scalar already equals its cumulative sum.
 
 
-def _where(condition, x, y, *, dtype):
+def _where(condition: mx.array, x: MlxOperand, y: MlxOperand, *, dtype: mx.Dtype) -> mx.array:
     """Cast both branches to the captured result dtype before selection."""
     # A PyTorch scalar may promote differently than an MLX scalar, so use the captured result dtype.
     return mx.where(condition, mx.array(x, dtype=dtype), mx.array(y, dtype=dtype))
 
 
-def _softmax(x, dim, dtype=None):
+def _softmax(x: mx.array, dim: int, dtype: torch.dtype | None = None) -> mx.array:
     """Preserve the requested axis and dtype using precise MLX softmax."""
     return mx.softmax(_cast(x, dtype), axis=dim, precise=True)  # Keep the requested softmax precision.
 
 
-def _sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, *,
-          scale=None, enable_gqa=False):
+def _sdpa(
+    query: mx.array,
+    key: mx.array,
+    value: mx.array,
+    attn_mask: mx.array | None = None,
+    dropout_p: float = 0.0,
+    is_causal: bool = False,
+    *,
+    scale: float | None = None,
+    enable_gqa: bool = False,
+) -> mx.array:
     """Lower direct PyTorch SDPA while preserving its inference semantics.
 
     Compatible rank-four layouts use MLX fast attention. Other batch layouts
@@ -290,7 +377,7 @@ def _sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, *,
     ):
         raise UnsupportedGraphError("SDPA requires compatible grouped-query head counts")
 
-    mask = attn_mask
+    mask: mx.array | Literal["causal"] | None = attn_mask
     if is_causal:
         if fast and queries == keys:
             mask = "causal"  # MLX's lower-right and PyTorch's upper-left masks agree for square scores.
@@ -313,13 +400,14 @@ def _sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, *,
         value = mx.repeat(value, group, axis=-3)
     scores = mx.matmul(query, mx.swapaxes(key, -1, -2)) * scale
     if mask is not None:
+        mask = cast(mx.array, mask)  # String masks return through the fast path above.
         scores = mx.where(mask, scores, -mx.inf) if mask.dtype == mx.bool_ else scores + mask
     probs = mx.softmax(scores, axis=-1, precise=True)
     probs = mx.where(mx.all(scores == -mx.inf, axis=-1, keepdims=True), 0, probs)
     return mx.matmul(probs, value)
 
 
-def _index_copy(x, dim, index, source):
+def _index_copy(x: mx.array, dim: int, index: mx.array, source: mx.array) -> mx.array:
     """Return a cache update as a new value, scattering along the token axis."""
     # MLX's scatter expects one destination index per source element.
     shape = [1] * x.ndim
@@ -328,7 +416,7 @@ def _index_copy(x, dim, index, source):
     return mx.put_along_axis(x, indices, source, axis=dim)  # Return updated cache data as a graph value.
 
 
-def _index(x, indices):
+def _index(x: mx.array, indices: Sequence[mx.array | None]) -> mx.array:
     """Translate ATen's retained axes and integer-coordinate gathers."""
     if any(index is not None and index.dtype not in (mx.int32, mx.int64) for index in indices):
         raise UnsupportedGraphError("advanced indexing requires integer tensors; boolean masks have data-dependent shapes")
@@ -336,7 +424,7 @@ def _index(x, indices):
     return x[tuple(slice(None) if index is None else index for index in indices)]
 
 
-def _prefix_select(x, dim, index):
+def _prefix_select(x: mx.array, dim: int, index: mx.array) -> mx.array:
     """Use a slice for an input the caller guarantees is a contiguous prefix."""
     # The caller promises that this designated input is arange(index.size).
     return _slice(x, dim, 0, index.size)  # Read the contiguous prefix without a gather.
@@ -344,7 +432,7 @@ def _prefix_select(x, dim, index):
 
 # FX uses callable targets for our fused nodes and overload names for ATen nodes.
 # The table covers inference values. Autograd, storage aliases, and strides are out of scope.
-LOWERINGS = {
+LOWERINGS: dict[str | Callable[..., object], Lowering] = {
     fused_attention: fused_attention,  # Run the recognized attention block as one MLX primitive.
     **{implementation: implementation for _, implementation in TRANSFORMER_RULES},  # Run fused transformer blocks.
     getitem: _tuple_getitem,  # FX uses Python getitem to unpack multi-output operators.
@@ -413,7 +501,7 @@ LOWERINGS = {
 }
 
 
-def _lowering(node):
+def _lowering(node: Node) -> Lowering | None:
     """Resolve an operator implementation and bind required export metadata."""
     # Fused nodes use callable identity; exported ATen nodes use overload names.
     implementation = LOWERINGS.get(node.target) or LOWERINGS.get(str(node.target))

@@ -4,10 +4,13 @@ Scalar inputs are traced as scalar tensors so export keeps them as placeholders.
 During matching they can bind to a model's literal constants as well as nodes.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import Callable
 
 import torch
+
+from ..types import PatternFunction, ShapeSpec
 
 
 @dataclass(frozen=True)
@@ -18,12 +21,12 @@ class Definition:
     shape arithmetic, whose values are resolved from the model during matching.
     """
     name: str
-    function: Callable
+    function: PatternFunction
     examples: tuple[torch.Tensor, ...]
-    dynamic_shapes: tuple | None = None
+    dynamic_shapes: tuple[ShapeSpec, ...] | None = None
 
 
-def rms_norm(x, weight, epsilon):
+def rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: torch.Tensor) -> torch.Tensor:
     """Normalize each last-axis feature vector, then apply its learned scale."""
     squared = x.square()
     mean_square = squared.mean(dim=-1, keepdim=True)
@@ -32,49 +35,49 @@ def rms_norm(x, weight, epsilon):
     return normalized * weight
 
 
-def swiglu(gate, up):
+def swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     """Apply SiLU to the gate and multiply the corresponding up-projection values."""
     return torch.nn.functional.silu(gate) * up
 
 
-def rotary_half(x, cosines, sines):
+def rotary_half(x: torch.Tensor, cosines: torch.Tensor, sines: torch.Tensor) -> torch.Tensor:
     """Describe half-vector RoPE rotation with externally computed angle tables."""
     half = x.shape[-1] // 2
     rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
     return x * cosines + rotated * sines
 
 
-def softcap_mask(scores, mask, cap):
+def softcap_mask(scores: torch.Tensor, mask: torch.Tensor, cap: torch.Tensor) -> torch.Tensor:
     """Bound scores smoothly before adding the attention mask."""
     return torch.tanh(scores / cap) * cap + mask
 
 
-def masked_attention(scores, mask, value):
+def masked_attention(scores: torch.Tensor, mask: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
     """Describe the attention tail with an additive mask and last-axis softmax."""
     return torch.softmax(scores + mask, dim=-1) @ value
 
 
-def unmasked_attention(scores, value):
+def unmasked_attention(scores: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
     """Describe the attention tail when its visible keys need no explicit mask."""
     return torch.softmax(scores, dim=-1) @ value
 
 
-def query_key(query, key):
+def query_key(query: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
     """Form attention scores by contracting query and key feature dimensions."""
     return query @ key.transpose(-1, -2)
 
 
-def score_multiply(scores, scale):
+def score_multiply(scores: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Capture one multiplicative factor in a potentially longer scaling chain."""
     return scores * scale
 
 
-def score_divide(scores, scale):
+def score_divide(scores: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """Capture one divisor while keeping its value available for validation."""
     return scores / scale
 
 
-def repeat_kv(source, query):
+def repeat_kv(source: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
     """Describe contiguous KV-head repetition using the query's head ratio."""
     batch, heads, length, width = source.shape
     groups = query.shape[1] // heads
@@ -82,7 +85,7 @@ def repeat_kv(source, query):
     return expanded.reshape(batch, heads * groups, length, width)
 
 
-def definitions():
+def definitions() -> tuple[Definition, ...]:
     """Create the complete catalog used by each incremental build preflight."""
     # Dimension bounds make tracing well-defined. Replacement checks and evaluated
     # shape expressions determine which concrete model shapes can use each kernel.

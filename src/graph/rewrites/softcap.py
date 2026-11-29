@@ -1,15 +1,20 @@
 """Fuse a soft cap followed by an additive mask without changing attention math."""
 
+from __future__ import annotations
+
 from functools import cache
 from math import isfinite, prod
+from typing import cast
 
 import mlx.core as mx
+from torch.fx import Node
 
+from ..types import MetalKernel, PatternMatcher, RewriteMatch, Shape
 from .utils import tensor_shape
 
 
 @cache
-def _kernel(shape, mask_shape):
+def _kernel(shape: Shape, mask_shape: Shape) -> MetalKernel:
     """Specialize mask addressing for a fixed score shape and broadcast layout."""
     # Inputs are made contiguous by Metal's wrapper. Address the small mask directly
     # instead of materializing its broadcast across every attention head.
@@ -22,7 +27,7 @@ def _kernel(shape, mask_shape):
     ]
     mask_index = " + ".join(terms) or "0u"
     mask_value = f"mask[{mask_index}]" if mask_shape else "mask"
-    return mx.fast.metal_kernel(
+    return cast(MetalKernel, mx.fast.metal_kernel(
         name="torch_mlx_softcap_mask",
         input_names=["scores", "mask", "cap", "size"], output_names=["out"],
         source=f"""
@@ -31,10 +36,10 @@ def _kernel(shape, mask_shape):
             float capped = cap * metal::tanh(scores[i] / cap);
             out[i] = capped + {mask_value};
         """,
-    )
+    ))
 
 
-def softcap_mask(scores, mask, cap):
+def softcap_mask(scores: mx.array, mask: mx.array, cap: float) -> mx.array:
     """Keep division, tanh, rescaling, and additive masking in one Metal pass.
 
     Masking follows the nonlinear cap so excluded scores retain their mask
@@ -50,13 +55,14 @@ def softcap_mask(scores, mask, cap):
     return out
 
 
-def select_softcap_mask(node, *, pattern):
+def select_softcap_mask(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
     """Check the cap and broadcast layout before selecting the Metal implementation."""
     match = pattern.match(node)
     if match is None:
         return None
     values, matched = match
-    scores, mask, cap = values["scores"], values["mask"], values["cap"]
+    scores, mask = values["scores"], values["mask"]
+    cap = cast(int | float, values["cap"])
     if type(cap) not in (float, int) or not isfinite(cap) or cap <= 0:
         return None
     shape, mask_shape = tensor_shape(scores), tensor_shape(mask)

@@ -1,23 +1,28 @@
 """Fuse normalization, rotary application, and gated activation in exported graphs."""
 
+from __future__ import annotations
+
 from functools import cache, partial
 from math import isfinite
+from typing import cast
 
 import mlx.core as mx
+from torch.fx import Graph, Node
 
-from .utils import rewrite_graph, tensor_shape
+from ..types import FusionCounts, MetalKernel, PatternMatcher, PatternRewriteRule, PatternSet, RewriteMatch
 from .softcap import select_softcap_mask, softcap_mask
+from .utils import rewrite_graph, tensor_shape
 
 
-def rms_norm(x, weight, eps):
+def rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
     """Run the recognized normalization with MLX's fused last-axis primitive."""
     return mx.fast.rms_norm(x, weight, eps)  # Replace square, mean, rsqrt, and scaling with one kernel.
 
 
 @cache
-def _swiglu_kernel():
+def _swiglu_kernel() -> MetalKernel:
     """Create one reusable Metal kernel that computes each gated output element."""
-    return mx.fast.metal_kernel(
+    return cast(MetalKernel, mx.fast.metal_kernel(
         name="torch_mlx_swiglu",
         input_names=["gate", "up", "size"], output_names=["out"],
         source="""
@@ -26,10 +31,10 @@ def _swiglu_kernel():
             float g = gate[i];
             out[i] = (g * (1.0f / (1.0f + metal::exp(-g)))) * up[i];
         """,
-    )
+    ))
 
 
-def swiglu(gate, up):
+def swiglu(gate: mx.array, up: mx.array) -> mx.array:
     """Execute equal-shaped gate and up tensors in a single elementwise pass."""
     if mx.default_device() == mx.cpu:
         return (gate * mx.sigmoid(gate)) * up  # Use the same gate math on CPU.
@@ -42,9 +47,9 @@ def swiglu(gate, up):
 
 
 @cache
-def _rotary_kernel():
+def _rotary_kernel() -> MetalKernel:
     """Create the half-rotation kernel, sharing per-token angles across heads."""
-    return mx.fast.metal_kernel(
+    return cast(MetalKernel, mx.fast.metal_kernel(
         name="torch_mlx_rotary_half",
         input_names=["x", "cosines", "sines", "heads", "length", "width", "size"],
         output_names=["out"],
@@ -58,10 +63,10 @@ def _rotary_kernel():
             float rotated = d < half_width ? -x[i + half_width] : x[i - half_width]; // Rotate [-second, first].
             out[i] = x[i] * cosines[trig] + rotated * sines[trig];
         """,
-    )
+    ))
 
 
-def rotary_half(x, cosines, sines):
+def rotary_half(x: mx.array, cosines: mx.array, sines: mx.array) -> mx.array:
     """Rotate [batch, heads, tokens, features] using supplied sine/cosine tables.
 
     Selection has checked an even feature width and angle-table shapes of
@@ -70,7 +75,7 @@ def rotary_half(x, cosines, sines):
     """
     if mx.default_device() == mx.cpu:
         first, second = mx.split(x, 2, axis=-1)
-        return x * cosines + mx.concatenate((-second, first), axis=-1) * sines  # CPU expansion.
+        return x * cosines + mx.concatenate([-second, first], axis=-1) * sines  # CPU expansion.
     _, heads, length, width = x.shape
     (out,) = _rotary_kernel()(  # Replace half slicing, negation, concatenation, and blending.
         inputs=[x, cosines, sines, heads, length, width, x.size],
@@ -80,7 +85,7 @@ def rotary_half(x, cosines, sines):
     return out
 
 
-def _rms_norm(node, *, pattern):
+def _rms_norm(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
     """Validate a function-derived RMSNorm match before selecting the MLX primitive."""
     match = pattern.match(node)
     if match is None:
@@ -88,7 +93,8 @@ def _rms_norm(node, *, pattern):
     values, matched = match
     # A scalar tensor epsilon can match structurally, but this MLX replacement
     # takes a positive finite Python scalar, which is checked below.
-    x, weight, epsilon = values["x"], values["weight"], values["epsilon"]
+    x, weight = values["x"], values["weight"]
+    epsilon = cast(int | float, values["epsilon"])
     shape = tensor_shape(x)
     if (
         shape and tensor_shape(weight) == (shape[-1],) and tensor_shape(node) == shape
@@ -98,7 +104,7 @@ def _rms_norm(node, *, pattern):
     return None
 
 
-def _swiglu(node, *, pattern):
+def _swiglu(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
     """Select the elementwise kernel when both captured branches have equal shapes."""
     match = pattern.match(node)
     if match is None:
@@ -111,7 +117,7 @@ def _swiglu(node, *, pattern):
     return None
 
 
-def _rotary_half(node, *, pattern):
+def _rotary_half(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
     """Check the vector pairing and head-broadcast angle layout required by Metal."""
     match = pattern.match(node)
     if match is None:
@@ -129,13 +135,13 @@ def _rotary_half(node, *, pattern):
 
 # Keep recognition/validation paired with the exact implementation inserted into
 # the graph. operators.py registers these same callables for execution.
-TRANSFORMER_RULES = (
+TRANSFORMER_RULES: tuple[PatternRewriteRule, ...] = (
     (_rms_norm, rms_norm), (_rotary_half, rotary_half), (_swiglu, swiglu),
     (select_softcap_mask, softcap_mask),
 )
 
 
-def fuse_transformer_ops(graph, patterns):
+def fuse_transformer_ops(graph: Graph, patterns: PatternSet) -> tuple[Graph, FusionCounts]:
     """Bind prepared pattern graphs to their selectors and apply the replacements."""
     # Patterns are a complete build snapshot prepared before graph optimization.
     rules = tuple(

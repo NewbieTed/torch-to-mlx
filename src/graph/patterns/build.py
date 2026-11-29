@@ -1,34 +1,38 @@
 """Incrementally build pattern graphs before model optimization starts."""
 
+from __future__ import annotations
+
 import inspect
 import json
 import os
-from pathlib import Path
 import sys
+from collections.abc import Iterable
+from pathlib import Path
+from typing import cast
 
 import torch
 
+from . import definitions as catalog, storage
 from .. import canonicalize as canonicalization
 from ..capture import capture
-from . import definitions as catalog
+from ..types import DynamicShapes, JsonValue, PatternFunction, PatternManifest
 from .matching import Pattern
-from . import storage
 
 
 class _Module(torch.nn.Module):
     """Present a plain pattern function through torch.export's module interface."""
 
-    def __init__(self, function):
+    def __init__(self, function: PatternFunction) -> None:
         """Keep the original callable available to the exporter."""
         super().__init__()
         self.function = function
 
-    def forward(self, *args):
+    def forward(self, *args: torch.Tensor) -> torch.Tensor:
         """Execute the mathematical definition on the tracing inputs."""
         return self.function(*args)
 
 
-def _sources(function, seen=None):
+def _sources(function: PatternFunction, seen: set[PatternFunction] | None = None) -> list[tuple[str, ...]]:
     """Fingerprint local helper source and referenced serializable configuration.
 
     The visited set prevents cycles between helpers. PyTorch implementation
@@ -38,10 +42,10 @@ def _sources(function, seen=None):
     if function in seen:
         return []
     seen.add(function)
-    result = [(function.__module__, function.__qualname__, inspect.getsource(function),
+    result: list[tuple[str, ...]] = [(function.__module__, function.__qualname__, inspect.getsource(function),
                repr(function.__defaults__), repr(function.__kwdefaults__))]
     closure = inspect.getclosurevars(function)
-    for name, value in sorted((closure.globals | closure.nonlocals).items()):
+    for name, value in sorted({**closure.globals, **closure.nonlocals}.items()):
         if inspect.isfunction(value) and (
             value.__module__ == function.__module__ or value.__module__.startswith("torch_to_mlx")
         ):
@@ -56,14 +60,14 @@ def _sources(function, seen=None):
     return result
 
 
-def _fingerprint(definition):
+def _fingerprint(definition: catalog.Definition) -> str:
     """Hash the pattern and shared tracing dependencies into its cache identity."""
     dependencies = (Path(__file__), Path(canonicalization.__file__), Path(storage.__file__),
                     Path(__file__).parent.parent / "rewrites" / "utils.py",
                     Path(__file__).parent.parent / "capture.py")
     return storage.digest({
         "format": storage.FORMAT_VERSION, "torch": torch.__version__, "name": definition.name,
-        "function": _sources(definition.function),
+        "function": cast(JsonValue, _sources(definition.function)),
         "examples": [(tuple(value.shape), str(value.dtype), str(value.device), value.tolist())
                      for value in definition.examples],
         "dynamic_shapes": repr(definition.dynamic_shapes),
@@ -71,7 +75,7 @@ def _fingerprint(definition):
     })
 
 
-def cache_directory():
+def cache_directory() -> Path:
     """Resolve the explicit override or the platform's user cache directory."""
     override = os.environ.get("TORCH_TO_MLX_PATTERN_CACHE")
     if override:
@@ -82,7 +86,10 @@ def cache_directory():
     return base / "torch-to-mlx" / "patterns"
 
 
-def build_patterns(directory=None, definitions=None):
+def build_patterns(
+    directory: str | Path | None = None,
+    definitions: Iterable[catalog.Definition] | None = None,
+) -> dict[str, Pattern]:
     """Prepare every registered pattern and return a ready-to-use snapshot.
 
     Valid content-addressed files are loaded without being rewritten. Missing or
@@ -93,7 +100,7 @@ def build_patterns(directory=None, definitions=None):
     definitions = catalog.definitions() if definitions is None else tuple(definitions)
     if len({definition.name for definition in definitions}) != len(definitions):
         raise ValueError("pattern names must be unique")
-    manifest = {"format": storage.FORMAT_VERSION, "patterns": {}}
+    manifest: PatternManifest = {"format": storage.FORMAT_VERSION, "patterns": {}}
     patterns = {}
     for definition in definitions:
         fingerprint = _fingerprint(definition)
@@ -106,7 +113,7 @@ def build_patterns(directory=None, definitions=None):
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             # Export keeps declared symbolic dimensions as evaluable expressions
             # in the pattern graph. Model captures can remain fixed-shape.
-            shapes = None if definition.dynamic_shapes is None else {"args": definition.dynamic_shapes}
+            shapes: DynamicShapes = None if definition.dynamic_shapes is None else {"args": definition.dynamic_shapes}
             program = capture(_Module(definition.function), definition.examples, dynamic_shapes=shapes)
             names = iter(inspect.signature(definition.function).parameters)
             graph = storage.encode_graph(canonicalization.canonicalize(program.graph), names)

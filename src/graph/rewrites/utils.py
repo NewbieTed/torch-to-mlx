@@ -1,12 +1,17 @@
 """Shared FX pattern matching and graph replacement helpers."""
 
+from __future__ import annotations
+
+from collections.abc import Sequence
 from copy import deepcopy
 
 import torch
-from torch.fx import Node
+from torch.fx import Graph, Node
+
+from ..types import FusionCounts, RewriteRule, Shape
 
 
-def tensor_shape(node):
+def tensor_shape(node: object) -> Shape | None:
     """Return the static float32 shape required by the fusion rules."""
     value = node.meta.get("val") if isinstance(node, Node) else None
     if isinstance(value, torch.Tensor) and value.dtype == torch.float32:
@@ -16,7 +21,7 @@ def tensor_shape(node):
     return None
 
 
-def rewrite_graph(graph, rules):
+def rewrite_graph(graph: Graph, rules: Sequence[RewriteRule]) -> tuple[Graph, FusionCounts]:
     """Apply the first matching rule at each node on a copy of the capture.
 
     Selectors return replacement inputs and internal nodes in consumer-first

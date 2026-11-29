@@ -1,19 +1,24 @@
 """Compose cached attention, score-scaling, and KV-layout pattern graphs."""
 
+from __future__ import annotations
+
 from math import isfinite
+from typing import cast
 
 import torch
 from torch.fx import Node
 
 from ..rewrites.utils import tensor_shape
+from ..types import AttentionCaptures, ConstantBuffers, FxValue, PatternSet
 
 
-def _constant_scale(value, buffers):
+def _constant_scale(value: FxValue, buffers: ConstantBuffers) -> float | None:
     """Read a literal or captured constant while retaining scalar-tensor rounding."""
     if type(value) in (float, int):
-        return float(value)
+        return float(cast(int | float, value))
     if tensor_shape(value) != ():
         return None
+    value = cast(Node, value)  # The metadata check above accepts only scalar FP32 graph nodes.
     if value.name in buffers:
         return float(buffers[value.name].item())
     if (
@@ -24,13 +29,18 @@ def _constant_scale(value, buffers):
     return None
 
 
-def _score_scale(node, patterns, buffers):
+def _score_scale(
+    node: FxValue,
+    patterns: PatternSet,
+    buffers: ConstantBuffers,
+) -> tuple[FxValue, float, list[Node]] | None:
     """Walk a constant scaling chain and return its input, scale, and matched nodes.
 
     The final product becomes fast attention's scale argument. Dynamic or invalid
     factors reject the fusion so their original graph calculations are retained.
     """
-    scale, removed = 1.0, []
+    scale = 1.0
+    removed: list[Node] = []
     while True:
         multiply = patterns["score_multiply"].match(node)
         match = multiply or patterns["score_divide"].match(node)
@@ -59,7 +69,11 @@ def _score_scale(node, patterns, buffers):
     return node, scale, removed
 
 
-def match_attention(node, patterns, buffers):
+def match_attention(
+    node: Node,
+    patterns: PatternSet,
+    buffers: ConstantBuffers,
+) -> tuple[AttentionCaptures, tuple[Node, ...]] | None:
     """Compose attention subpatterns into captures for replacement validation.
 
     Start at softmax(scores [+ mask]) @ value, trace the score scaling back to
@@ -78,16 +92,16 @@ def match_attention(node, patterns, buffers):
     if product is None:
         return None
     query_key, score_chain = product
-    query, repeated_key = query_key["query"], query_key["key"]
-    repeated_value = values["value"]
+    query, repeated_key = cast(Node, query_key["query"]), cast(Node, query_key["key"])
+    repeated_value = cast(Node, values["value"])
     # Prebinding the query makes the repeat count depend on this attention site's
     # head ratio instead of the head counts used when tracing the pattern.
     keys = patterns["repeat_kv"].match(repeated_key, inputs={"query": query})
     values_match = patterns["repeat_kv"].match(repeated_value, inputs={"query": query})
-    key, key_chain = (repeated_key, ()) if keys is None else (keys[0]["source"], keys[1])
-    value, value_chain = (repeated_value, ()) if values_match is None else (values_match[0]["source"], values_match[1])
-    captures = {
-        "query": query, "key": key, "value": value, "scale": scale, "mask": values.get("mask"),
+    key, key_chain = (repeated_key, ()) if keys is None else (cast(Node, keys[0]["source"]), keys[1])
+    value, value_chain = (repeated_value, ()) if values_match is None else (cast(Node, values_match[0]["source"]), values_match[1])
+    captures: AttentionCaptures = {
+        "query": query, "key": key, "value": value, "scale": scale, "mask": cast(Node | None, values.get("mask")),
         "repeated_key": repeated_key, "repeated_value": repeated_value,
     }
     # The rewrite removes the final output itself. Supply its internal consumers
