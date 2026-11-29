@@ -13,8 +13,11 @@ Soft capping followed by an additive mask is fused into a custom Metal kernel
 when the graph has matching positive constant cap values and FP32 tensor shapes.
 Active-prefix decoding is available as an export option.
 
-Before fusion, a shared canonicalization pass normalizes FP32 square expressions,
-operator arguments, reduction axes, and identity casts. RMSNorm is defined as an
+Before fusion, a shared canonicalization pass normalizes square expressions,
+operator arguments, reduction axes, and same-dtype casts across standard floating
+precisions. Shape and dtype inspection are independent, and replacement selectors
+retain explicit FP32 eligibility checks for the currently validated kernels.
+RMSNorm is defined as an
 executable PyTorch function. Its prebuilt ATen graph is matched with shared
 operand-order handling and repeated-input checks, then lowered to MLX fast RMSNorm
 when its numerical, shape, and dtype requirements hold.
@@ -100,7 +103,7 @@ cache files, and `matching.py` for graph matching and shape-expression evaluatio
 `patterns/attention.py` composes the attention subpatterns. Replacement constraints
 and MLX implementations live in `graph/rewrites/`. Shared FX utilities live in
 `graph/rewrites/utils.py`; `graph/canonicalize.py` normalizes both traced patterns
-and model graphs.
+and model graphs. `graph/metadata.py` inspects tensor shapes and dtypes separately.
 
 The goal is to support more autoregressive architectures through the same
 graph pipeline. To add one, implement the

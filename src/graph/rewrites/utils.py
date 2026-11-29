@@ -8,17 +8,8 @@ from copy import deepcopy
 import torch
 from torch.fx import Graph, Node
 
-from ..types import FusionCounts, RewriteRule, Shape
-
-
-def tensor_shape(node: object) -> Shape | None:
-    """Return the static float32 shape required by the fusion rules."""
-    value = node.meta.get("val") if isinstance(node, Node) else None
-    if isinstance(value, torch.Tensor) and value.dtype == torch.float32:
-        shape = tuple(value.shape)
-        if all(type(dim) is int and dim > 0 for dim in shape):
-            return shape
-    return None
+from ..metadata import tensor_dtype, tensor_shape
+from ..types import FusionCounts, RewriteRule
 
 
 def rewrite_graph(graph: Graph, rules: Sequence[RewriteRule]) -> tuple[Graph, FusionCounts]:
@@ -54,7 +45,7 @@ def rewrite_graph(graph: Graph, rules: Sequence[RewriteRule]) -> tuple[Graph, Fu
                     str(user.target) == "aten._assert_tensor_metadata.default"
                     and user.args == (original,) and not user.users
                     and user.kwargs == {
-                        "dtype": torch.float32, "device": torch.device("cpu"), "layout": torch.strided
+                        "dtype": tensor_dtype(original), "device": torch.device("cpu"), "layout": torch.strided
                     }
                     and tensor_shape(original) is not None
                 ):

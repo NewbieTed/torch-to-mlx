@@ -1,4 +1,4 @@
-"""Normalize equivalent FP32 graph representations before optimization.
+"""Normalize equivalent graph representations with explicit precision checks.
 
 Keep evaluation order and precision-changing casts intact. This pass operates
 on a copy so the original exported program remains a usable PyTorch reference.
@@ -12,7 +12,7 @@ from typing import cast
 import torch
 from torch.fx import Graph, Node
 
-from .rewrites.utils import tensor_shape
+from .metadata import tensor_dtype, tensor_shape
 
 
 # Restrict schema normalization to operators covered by the current rules.
@@ -24,6 +24,10 @@ _NORMALIZED_OPS = {
     "aten.view.default",
     "aten.slice.Tensor", "aten.expand.default",
 }
+
+# These square representations are checked across the standard floating formats.
+# Replacement kernels impose their own, separate precision requirements.
+_SQUARE_DTYPES = {torch.float16, torch.bfloat16, torch.float32, torch.float64}
 
 
 def _arguments(node: Node) -> None:
@@ -64,8 +68,8 @@ def _arguments(node: Node) -> None:
 def canonicalize(graph: Graph) -> Graph:
     """Return a normalized copy while retaining value semantics and arithmetic order.
 
-    Shape and dtype metadata prove the FP32-specific equivalences below. The
-    exported reference graph stays available for independent PyTorch checks.
+    Shape metadata resolves axes, while dtype metadata proves precision-sensitive
+    equivalences. The original export remains available for PyTorch checks.
     """
     graph = deepcopy(graph)
     for node in tuple(graph.nodes):
@@ -73,6 +77,8 @@ def canonicalize(graph: Graph) -> Graph:
             continue
         _arguments(node)
         target = str(node.target)
+        source_dtype = tensor_dtype(node.args[0])
+        result_dtype = tensor_dtype(node)
         if target == "aten.div.Scalar":
             node.target = torch.ops.aten.div.Tensor  # True scalar division uses the same broadcast semantics.
         if target == "aten.view.default":
@@ -82,24 +88,27 @@ def canonicalize(graph: Graph) -> Graph:
             graph.erase_node(node)
             continue
         if target == "aten.softmax.int" and len(node.args) == 3:
-            if node.args[2] == torch.float32 and tensor_shape(node.args[0]) is not None:
-                node.args = node.args[:2]  # Explicit FP32 softmax matches the implicit FP32 input dtype.
-        if target == "aten.to.dtype" and not node.kwargs and node.args[1:] == (torch.float32,):
+            if source_dtype is not None and source_dtype.is_floating_point and node.args[2] == source_dtype == result_dtype:
+                node.args = node.args[:2]  # The explicit result dtype already matches the input dtype.
+        if target == "aten.to.dtype" and not node.kwargs and len(node.args) == 2:
             # A cast crossing a precision boundary must remain in the graph.
-            if tensor_shape(node.args[0]) is not None and tensor_shape(node) is not None:
-                node.replace_all_uses_with(node.args[0])  # Eliminate a proven FP32 identity cast.
+            if source_dtype is not None and node.args[1] == source_dtype == result_dtype:
+                node.replace_all_uses_with(node.args[0])  # Eliminate a proven same-dtype identity cast.
                 graph.erase_node(node)
                 continue
         if target == "aten.square.default" or (
             target == "aten.mul.Tensor" and node.args[0] is node.args[1]
         ):
-            if tensor_shape(node.args[0]) is not None and not node.kwargs:
-                node.target = torch.ops.aten.pow.Tensor_Scalar  # Give FP32 squaring one canonical operator.
+            if source_dtype in _SQUARE_DTYPES and source_dtype == result_dtype and not node.kwargs:
+                node.target = torch.ops.aten.pow.Tensor_Scalar  # Give equivalent floating squares one operator.
                 node.args = (node.args[0], 2)
         if target == "aten.mean.dim" and len(node.args) >= 2:
             shape = tensor_shape(node.args[0])
-            if shape and node.kwargs.get("dtype") == torch.float32:
-                # An FP32 input already gives this reduction its requested dtype.
+            if (
+                source_dtype is not None and (source_dtype.is_floating_point or source_dtype.is_complex)
+                and node.kwargs.get("dtype") == source_dtype == result_dtype
+            ):
+                # A reduction with matching input/result dtypes needs no cast.
                 node.kwargs = {key: value for key, value in node.kwargs.items() if key != "dtype"}
             axes = node.args[1]
             if shape and axes and all(-len(shape) <= axis < len(shape) for axis in axes):

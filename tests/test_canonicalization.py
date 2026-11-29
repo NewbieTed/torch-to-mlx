@@ -10,6 +10,11 @@ import torch
 
 from torch_to_mlx.graph.canonicalize import canonicalize
 from torch_to_mlx.graph.executor import MlxForward
+from torch_to_mlx.graph.metadata import tensor_dtype, tensor_shape
+from torch_to_mlx.graph.patterns import build_patterns
+from torch_to_mlx.graph.patterns.attention import match_attention
+from torch_to_mlx.graph.rewrites.attention import fuse_attention
+from torch_to_mlx.graph.rewrites.transformer import fuse_transformer_ops
 
 
 class RMSExpression(torch.nn.Module):
@@ -40,6 +45,108 @@ class RMSExpression(torch.nn.Module):
 
 
 class CanonicalizationTests(unittest.TestCase):
+    def test_shape_and_dtype_metadata_are_independent(self):
+        graph = torch.fx.Graph()
+        node = graph.placeholder("x")
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64, torch.int64):
+            with self.subTest(dtype=dtype):
+                node.meta["val"] = torch.empty(2, 3, dtype=dtype)
+                self.assertEqual(tensor_shape(node), (2, 3))
+                self.assertEqual(tensor_dtype(node), dtype)
+        node.meta["val"] = torch.empty(0, 3, dtype=torch.float16)
+        self.assertIsNone(tensor_shape(node))
+        self.assertEqual(tensor_dtype(node), torch.float16)
+
+    def test_floating_square_variants_preserve_edge_values(self):
+        class Squares(torch.nn.Module):
+            def forward(self, x):
+                return x * x, x.square(), x.pow(2)
+
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            with self.subTest(dtype=dtype):
+                limits = torch.finfo(dtype)
+                source = torch.tensor([
+                    -float("inf"), -limits.max, -1, -0.0, 0.0, limits.tiny,
+                    limits.tiny / 2, 1, limits.max, float("inf"), float("nan"),
+                ], dtype=dtype)
+                program = torch.export.export(Squares(), (source,))
+                graph = canonicalize(program.graph)
+                squares = [node for node in graph.nodes if node.op == "call_function"]
+                self.assertTrue(all(str(node.target) == "aten.pow.Tensor_Scalar" for node in squares))
+                actual = torch.fx.GraphModule(program.graph_module, graph)(source)
+                torch.testing.assert_close(actual, Squares()(source), rtol=0, atol=0, equal_nan=True)
+
+    def test_same_dtype_casts_and_reduction_options_are_removed_across_precisions(self):
+        class SameDtype(torch.nn.Module):
+            def forward(self, x):
+                same = x.to(x.dtype)
+                return same, same.mean(-1, keepdim=True, dtype=x.dtype), same.softmax(-1, dtype=x.dtype)
+
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            with self.subTest(dtype=dtype):
+                args = (self.args[0].to(dtype),)
+                program = torch.export.export(SameDtype(), args)
+                graph = canonicalize(program.graph)
+                self.assertFalse(any(str(node.target) == "aten.to.dtype" for node in graph.nodes))
+                mean = next(node for node in graph.nodes if str(node.target) == "aten.mean.dim")
+                self.assertEqual(mean.args[1], [2])
+                self.assertNotIn("dtype", mean.kwargs)
+                softmax = next(node for node in graph.nodes if str(node.target) == "aten.softmax.int")
+                self.assertEqual(len(softmax.args), 2)
+                actual = torch.fx.GraphModule(program.graph_module, graph)(*args)
+                torch.testing.assert_close(actual, SameDtype()(*args))
+
+    def test_explicit_precision_changes_survive_dtype_general_canonicalization(self):
+        class Promote(torch.nn.Module):
+            def forward(self, x):
+                return x.to(torch.float32), x.mean(-1, dtype=torch.float32), x.softmax(-1, dtype=torch.float32)
+
+        for dtype in (torch.float16, torch.bfloat16, torch.float64):
+            with self.subTest(dtype=dtype):
+                args = (self.args[0].to(dtype),)
+                program = torch.export.export(Promote(), args)
+                graph = canonicalize(program.graph)
+                cast = next(node for node in graph.nodes if str(node.target) == "aten.to.dtype")
+                self.assertEqual(cast.args[1], torch.float32)
+                mean = next(node for node in graph.nodes if str(node.target) == "aten.mean.dim")
+                self.assertEqual(mean.kwargs["dtype"], torch.float32)
+                softmax = next(node for node in graph.nodes if str(node.target) == "aten.softmax.int")
+                self.assertEqual(softmax.args[2], torch.float32)
+                actual = torch.fx.GraphModule(program.graph_module, graph)(*args)
+                torch.testing.assert_close(actual, Promote()(*args))
+
+    def test_non_fp32_patterns_match_without_selecting_fp32_kernels(self):
+        class Computations(torch.nn.Module):
+            def forward(self, x, up, cosine, sine, key, value, mask):
+                half = x.shape[-1] // 2
+                rotary = x * cosine + torch.cat((-x[..., half:], x[..., :half]), -1) * sine
+                scores = x @ key.transpose(-1, -2)
+                return (
+                    torch.nn.functional.silu(x) * up,
+                    rotary,
+                    (scores / 5.0).tanh() * 5.0 + mask,
+                    torch.softmax(scores * 0.125 + mask, -1) @ value,
+                )
+
+        patterns = build_patterns()
+        for dtype in (torch.float16, torch.bfloat16, torch.float64):
+            with self.subTest(dtype=dtype):
+                shapes = ((1, 2, 3, 8), (1, 2, 3, 8), (1, 1, 3, 8), (1, 1, 3, 8),
+                          (1, 2, 5, 8), (1, 2, 5, 8), (1, 1, 3, 5))
+                args = tuple(torch.ones(shape, dtype=dtype) for shape in shapes)
+                program = torch.export.export(Computations(), args)
+                graph = canonicalize(program.graph)
+                outputs = list(graph.nodes)[-1].args[0]
+                for name, node in zip(("swiglu", "rotary_half", "softcap_mask"), outputs[:3], strict=True):
+                    self.assertIsNotNone(patterns[name].match(node))
+                self.assertIsNotNone(match_attention(outputs[3], patterns, {}))
+                graph, attention_sites = fuse_attention(graph, patterns)
+                self.assertEqual(attention_sites, 0)
+                graph, counts = fuse_transformer_ops(graph, patterns)
+                self.assertTrue(all(count == 0 for count in counts.values()))
+                actual = torch.fx.GraphModule(program.graph_module, graph)(*args)
+                torch.testing.assert_close(actual, Computations()(*args))
+
     def setUp(self):
         generator = torch.Generator().manual_seed(91)
         self.args = (torch.randn(2, 3, 8, generator=generator), torch.randn(8, generator=generator))

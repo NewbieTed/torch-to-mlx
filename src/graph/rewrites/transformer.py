@@ -7,11 +7,13 @@ from math import isfinite
 from typing import cast
 
 import mlx.core as mx
+import torch
 from torch.fx import Graph, Node
 
 from ..types import FusionCounts, MetalKernel, PatternMatcher, PatternRewriteRule, PatternSet, RewriteMatch
 from .softcap import select_softcap_mask, softcap_mask
-from .utils import rewrite_graph, tensor_shape
+from ..metadata import tensor_dtype, tensor_shape
+from .utils import rewrite_graph
 
 
 def rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
@@ -94,6 +96,8 @@ def _rms_norm(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
     # A scalar tensor epsilon can match structurally, but this MLX replacement
     # takes a positive finite Python scalar, which is checked below.
     x, weight = values["x"], values["weight"]
+    if any(tensor_dtype(value) != torch.float32 for value in (x, weight, *matched)):
+        return None  # Precision eligibility is checked separately from graph structure and shape.
     epsilon = cast(int | float, values["epsilon"])
     shape = tensor_shape(x)
     if (
@@ -111,6 +115,8 @@ def _swiglu(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
         return None
     values, matched = match
     gate, up = values["gate"], values["up"]
+    if any(tensor_dtype(value) != torch.float32 for value in (gate, up, *matched)):
+        return None  # This custom kernel's validated arithmetic is FP32.
     shape = tensor_shape(gate)
     if shape and shape == tensor_shape(up) == tensor_shape(node):
         return (gate, up), matched[1:]  # Select the fused SiLU and gate multiplication kernel.
@@ -124,6 +130,8 @@ def _rotary_half(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
         return None
     values, matched = match
     x, cosines, sines = values["x"], values["cosines"], values["sines"]
+    if any(tensor_dtype(value) != torch.float32 for value in (x, cosines, sines, *matched)):
+        return None  # The kernel reads feature and angle buffers as Metal float values.
     shape = tensor_shape(x)
     if not shape or len(shape) != 4 or shape[-1] % 2 or tensor_shape(node) != shape:
         return None

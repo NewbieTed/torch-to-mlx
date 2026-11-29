@@ -14,6 +14,7 @@ import torch
 
 from . import definitions as catalog, storage
 from .. import canonicalize as canonicalization
+from .. import metadata
 from ..capture import capture
 from ..types import DynamicShapes, JsonValue, PatternFunction, PatternManifest
 from .matching import Pattern
@@ -63,6 +64,7 @@ def _sources(function: PatternFunction, seen: set[PatternFunction] | None = None
 def _fingerprint(definition: catalog.Definition) -> str:
     """Hash the pattern and shared tracing dependencies into its cache identity."""
     dependencies = (Path(__file__), Path(canonicalization.__file__), Path(storage.__file__),
+                    Path(metadata.__file__),
                     Path(__file__).parent.parent / "rewrites" / "utils.py",
                     Path(__file__).parent.parent / "capture.py")
     return storage.digest({

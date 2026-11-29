@@ -7,10 +7,11 @@ from math import isfinite, prod
 from typing import cast
 
 import mlx.core as mx
+import torch
 from torch.fx import Node
 
 from ..types import MetalKernel, PatternMatcher, RewriteMatch, Shape
-from .utils import tensor_shape
+from ..metadata import tensor_dtype, tensor_shape
 
 
 @cache
@@ -62,6 +63,8 @@ def select_softcap_mask(node: Node, *, pattern: PatternMatcher) -> RewriteMatch 
         return None
     values, matched = match
     scores, mask = values["scores"], values["mask"]
+    if any(tensor_dtype(value) != torch.float32 for value in (scores, mask, *matched)):
+        return None  # Keep the kernel's FP32 contract explicit at replacement selection.
     cap = cast(int | float, values["cap"])
     if type(cap) not in (float, int) or not isfinite(cap) or cap <= 0:
         return None

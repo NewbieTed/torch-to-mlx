@@ -8,7 +8,7 @@ from typing import cast
 import torch
 from torch.fx import Node
 
-from ..rewrites.utils import tensor_shape
+from ..metadata import tensor_dtype, tensor_shape
 from ..types import AttentionCaptures, ConstantBuffers, FxValue, PatternSet
 
 
@@ -16,7 +16,9 @@ def _constant_scale(value: FxValue, buffers: ConstantBuffers) -> float | None:
     """Read a literal or captured constant while retaining scalar-tensor rounding."""
     if type(value) in (float, int):
         return float(cast(int | float, value))
-    if tensor_shape(value) != ():
+    # Folding a tensor into fast attention's Python scale has an explicit FP32
+    # rounding contract. Shape inspection itself imposes no precision limit.
+    if tensor_shape(value) != () or tensor_dtype(value) != torch.float32:
         return None
     value = cast(Node, value)  # The metadata check above accepts only scalar FP32 graph nodes.
     if value.name in buffers:

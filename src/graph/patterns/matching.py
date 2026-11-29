@@ -12,7 +12,7 @@ from typing import cast
 import torch
 from torch.fx import Node
 
-from ..rewrites.utils import tensor_shape
+from ..metadata import tensor_shape
 from ..types import (
     ArgumentPairs,
     Bindings,
@@ -90,7 +90,7 @@ class Pattern:
         if record["target"] == "aten.sym_size.int":
             shape = tensor_shape(args[0])
             if not shape:
-                raise ValueError("shape expressions require a static FP32 tensor")
+                raise ValueError("shape expressions require a static nonempty tensor")
             source = self.nodes[cast(NodeReference, record["args"][0])["node"]]
             # Interpret axes from the end so equivalent dimensions survive a
             # different model rank, just as last-axis reduction matching does.

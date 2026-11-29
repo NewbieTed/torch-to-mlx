@@ -10,7 +10,8 @@ from torch.fx import Graph, Node
 
 from ..patterns.attention import match_attention
 from ..types import AttentionRewriteMatch, ConstantBuffers, PatternSet, RewriteMatch, Shape
-from .utils import rewrite_graph, tensor_shape
+from ..metadata import tensor_dtype, tensor_shape
+from .utils import rewrite_graph
 
 
 def fused_attention(
@@ -45,6 +46,11 @@ def _select_attention(node: Node, patterns: PatternSet, buffers: ConstantBuffers
     query, key, value = values["query"], values["key"], values["value"]
     repeated_key, repeated_value = values["repeated_key"], values["repeated_value"]
     scale, mask = values["scale"], values["mask"]
+    tensors = (query, key, value, repeated_key, repeated_value, node, *matched)
+    if any(tensor_dtype(tensor) != torch.float32 for tensor in tensors):
+        return None  # Retain the precision contract validated for this eager-attention replacement.
+    if mask is not None and tensor_dtype(mask) != torch.float32:
+        return None
     q, k, v = map(tensor_shape, (query, key, value))
     if any(shape is None or len(shape) != 4 for shape in (q, k, v)):
         return None
