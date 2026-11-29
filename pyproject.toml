@@ -17,6 +17,17 @@ benchmark = ["mlx-lm==0.32.2"]
 [project.scripts]
 torch-to-mlx = "torch_to_mlx.__main__:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["torch_to_mlx*"]
+[tool.setuptools]
+packages = [
+    "torch_to_mlx",
+    "torch_to_mlx.cli",
+    "torch_to_mlx.conversion",
+    "torch_to_mlx.graph",
+    "torch_to_mlx.graph.patterns",
+    "torch_to_mlx.graph.rewrites",
+    "torch_to_mlx.models",
+    "torch_to_mlx.runtime",
+]
+
+[tool.setuptools.package-dir]
+torch_to_mlx = "src"
