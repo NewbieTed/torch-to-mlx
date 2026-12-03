@@ -17,13 +17,30 @@ from .utils import rewrite_graph
 
 
 def rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
-    """Run the recognized normalization with MLX's fused last-axis primitive."""
+    """Run the recognized normalization with MLX's fused last-axis primitive.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        weight: Learned MLX scale along the final feature axis.
+        eps: Positive finite normalization epsilon selected during conversion.
+
+    Output:
+        mx.array: RMS-normalized and weighted result with x.shape.
+    """
     return mx.fast.rms_norm(x, weight, eps)  # Replace square, mean, rsqrt, and scaling with one kernel.
 
 
 @cache
 def _swiglu_kernel() -> MetalKernel:
-    """Create one reusable Metal kernel that computes each gated output element."""
+    """Create one reusable Metal kernel that computes each gated output element.
+
+    Inputs:
+        None: Takes no explicit arguments.
+
+    Output:
+        MetalKernel: Reusable callable computing SiLU(gate) * up in one elementwise pass.
+        Repeated calls: functools.cache reuses the created kernel callable.
+    """
     return cast(MetalKernel, mx.fast.metal_kernel(
         name="torch_mlx_swiglu",
         input_names=["gate", "up", "size"], output_names=["out"],
@@ -37,7 +54,16 @@ def _swiglu_kernel() -> MetalKernel:
 
 
 def swiglu(gate: mx.array, up: mx.array) -> mx.array:
-    """Execute equal-shaped gate and up tensors in a single elementwise pass."""
+    """Execute equal-shaped gate and up tensors in a single elementwise pass.
+
+    Inputs:
+        gate: Resolved MLX gating tensor.
+        up: Resolved MLX up-projection tensor with gate.shape.
+
+    Output:
+        mx.array: SiLU(gate) * up with the same shape.
+        CPU device: Uses ordinary MLX expressions instead of the custom Metal kernel.
+    """
     if mx.default_device() == mx.cpu:
         return (gate * mx.sigmoid(gate)) * up  # Use the same gate math on CPU.
     # Export preserves this custom kernel. A compiled Python expression is traced as separate ops.
@@ -50,7 +76,16 @@ def swiglu(gate: mx.array, up: mx.array) -> mx.array:
 
 @cache
 def _rotary_kernel() -> MetalKernel:
-    """Create the half-rotation kernel, sharing per-token angles across heads."""
+    """Create the half-rotation kernel, sharing per-token angles across heads.
+
+    Inputs:
+        None: Takes no explicit arguments.
+
+    Output:
+        MetalKernel: Reusable callable rotating paired half-vector features and blending angle
+            tables.
+        Repeated calls: functools.cache reuses the created kernel callable.
+    """
     return cast(MetalKernel, mx.fast.metal_kernel(
         name="torch_mlx_rotary_half",
         input_names=["x", "cosines", "sines", "heads", "length", "width", "size"],
@@ -69,11 +104,19 @@ def _rotary_kernel() -> MetalKernel:
 
 
 def rotary_half(x: mx.array, cosines: mx.array, sines: mx.array) -> mx.array:
-    """Rotate [batch, heads, tokens, features] using supplied sine/cosine tables.
+    """Rotate [batch, heads, tokens, features] using supplied sine/cosine tables.  Selection has
+        checked an even feature width and angle-table shapes of [batch, 1, tokens, features].
+        Each output reads its paired feature directly, avoiding a separately materialized
+        rotated tensor.
 
-    Selection has checked an even feature width and angle-table shapes of
-    [batch, 1, tokens, features]. Each output reads its paired feature directly,
-    avoiding a separately materialized rotated tensor.
+    Inputs:
+        x: MLX tensor [batch, heads, tokens, even_features].
+        cosines: Cosine table [batch, 1, tokens, features], shared across heads.
+        sines: Sine table with the same shape as cosines.
+
+    Output:
+        mx.array: Half-vector rotary result with x.shape.
+        CPU device: Uses splitting/concatenation expressions instead of the custom Metal kernel.
     """
     if mx.default_device() == mx.cpu:
         first, second = mx.split(x, 2, axis=-1)
@@ -88,7 +131,18 @@ def rotary_half(x: mx.array, cosines: mx.array, sines: mx.array) -> mx.array:
 
 
 def _rms_norm(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
-    """Validate a function-derived RMSNorm match before selecting the MLX primitive."""
+    """Validate a function-derived RMSNorm match before selecting the MLX primitive.
+
+    Inputs:
+        node: Candidate original model FX output anchor.
+        pattern: Prepared mathematical template matcher for this replacement.
+
+    Output:
+        RewriteMatch: Ordered original FX inputs/literals and consumer-first internal cleanup
+            nodes, excluding the anchor.
+        None: Pattern matching fails or FP32 structure, matching last-axis weights, and positive
+            finite scalar epsilon requirements are not met.
+    """
     match = pattern.match(node)
     if match is None:
         return None
@@ -109,7 +163,18 @@ def _rms_norm(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
 
 
 def _swiglu(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
-    """Select the elementwise kernel when both captured branches have equal shapes."""
+    """Select the elementwise kernel when both captured branches have equal shapes.
+
+    Inputs:
+        node: Candidate original model FX output anchor.
+        pattern: Prepared mathematical template matcher for this replacement.
+
+    Output:
+        RewriteMatch: Ordered original FX inputs/literals and consumer-first internal cleanup
+            nodes, excluding the anchor.
+        None: Pattern matching fails or FP32 structure and equal nonempty gate/up/output shapes
+            requirements are not met.
+    """
     match = pattern.match(node)
     if match is None:
         return None
@@ -124,7 +189,18 @@ def _swiglu(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
 
 
 def _rotary_half(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
-    """Check the vector pairing and head-broadcast angle layout required by Metal."""
+    """Check the vector pairing and head-broadcast angle layout required by Metal.
+
+    Inputs:
+        node: Candidate original model FX output anchor.
+        pattern: Prepared mathematical template matcher for this replacement.
+
+    Output:
+        RewriteMatch: Ordered original FX inputs/literals and consumer-first internal cleanup
+            nodes, excluding the anchor.
+        None: Pattern matching fails or FP32 structure, rank-four input, even feature width, and
+            head-broadcast angle shapes requirements are not met.
+    """
     match = pattern.match(node)
     if match is None:
         return None
@@ -150,7 +226,16 @@ TRANSFORMER_RULES: tuple[PatternRewriteRule, ...] = (
 
 
 def fuse_transformer_ops(graph: Graph, patterns: PatternSet) -> tuple[Graph, FusionCounts]:
-    """Bind prepared pattern graphs to their selectors and apply the replacements."""
+    """Bind prepared pattern graphs to their selectors and apply the replacements.
+
+    Inputs:
+        graph: FX model graph copied before rewrites.
+        patterns: Prepared named matchers from one complete pattern-build snapshot.
+
+    Output:
+        graph: Rewritten copy with eligible transformer computations fused.
+        counts: Number of sites replaced by each registered implementation, including zeros.
+    """
     # Patterns are a complete build snapshot prepared before graph optimization.
     rules = tuple(
         (partial(matcher, pattern=patterns[implementation.__name__]), implementation)

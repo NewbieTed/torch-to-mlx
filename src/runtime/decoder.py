@@ -8,7 +8,16 @@ import numpy as np
 
 
 def prefill_inputs(prompt, *, implicit_causal=False):
-    """Pack a batch-one prompt and its positions for the saved prefill trace."""
+    """Pack a batch-one prompt and its positions for the saved prefill trace.
+
+    Inputs:
+        prompt: Batch-one prompt token IDs as a flat sequence.
+        implicit_causal: Omit the explicit mask when the saved graph supplies causal masking.
+
+    Output:
+        tuple[np.ndarray, ...]: int64 token IDs [1, length] and positions [length].
+        Explicit-mask mode: Adds a float32 [1, 1, length, length] additive causal mask.
+    """
     length = len(prompt)
     tokens = np.array([prompt], dtype=np.int64), np.arange(length, dtype=np.int64)
     if implicit_causal:
@@ -20,7 +29,20 @@ def prefill_inputs(prompt, *, implicit_causal=False):
 
 
 def decode_inputs(token, position, capacity, *, active_prefix=False):
-    """Pack the single-token inputs expected by the chosen decode variant."""
+    """Pack the single-token inputs expected by the chosen decode variant.
+
+    Inputs:
+        token: Previously predicted token ID consumed by this step.
+        position: Absolute position at which this token is written into the cache.
+        capacity: Maximum number of token positions reserved in each key/value cache.
+        active_prefix: Use visible-prefix position indices instead of a full-capacity additive
+            mask.
+
+    Output:
+        tuple[np.ndarray, ...]: int64 token IDs [1, 1], positions [1], and an attention input.
+        active_prefix=True: Attention input is arange(position + 1); otherwise it is a full-
+            capacity additive mask.
+    """
     if active_prefix:
         attention_input = np.arange(position + 1, dtype=np.int64)  # Select a trace by visible prefix length.
     else:
@@ -36,6 +58,25 @@ class MlxDecoder:
         self, capacity, prefill_graph=None, decode_graph=None, *, sync_decode=False,
         prefix_position_range=None, implicit_causal_prefill=False,
     ):
+        """Configure prefill and decode execution with explicit cache state.
+
+        Inputs:
+            self: Instance providing the state and behavior described by this method.
+            capacity: Maximum number of token positions reserved in each key/value cache.
+            prefill_graph: Callable prefill trace; None defers assignment until capture or
+                loading.
+            decode_graph: Callable single-token trace; None defers assignment until capture or
+                loading.
+            sync_decode: Materialize logits and the updated cache after each decode call when
+                True.
+            prefix_position_range: Optional half-open [first, end) range of positions covered by
+                saved prefix traces.
+            implicit_causal_prefill: Prepare prompt inputs without an explicit mask when the
+                graph supplies one.
+
+        Output:
+            None: Stores configuration and callables; the cache is initialized by prefill.
+        """
         self.capacity = capacity
         self.prefill_graph = prefill_graph
         self.decode_graph = decode_graph
@@ -44,6 +85,19 @@ class MlxDecoder:
         self.implicit_causal_prefill = implicit_causal_prefill
 
     def prefill(self, prompt):
+        """Run the prompt trace and initialize padded key/value cache buffers.
+
+        Inputs:
+            self: Instance providing the state and behavior described by this method.
+            prompt: Flat token-ID sequence matching the prefill trace length; must fit capacity.
+
+        Output:
+            mx.array: Vocabulary logits for the final prompt position.
+
+        Side effects:
+            self.cache: Replaces prior cache state with prompt results padded to capacity;
+                materializes logits and cache.
+        """
         inputs = prefill_inputs(prompt, implicit_causal=self.implicit_causal_prefill)
         logits, *cache = self.prefill_graph(*map(mx.array, inputs))
         # The prompt produces a tight cache. Reserve room for future tokens on axis two.
@@ -55,6 +109,23 @@ class MlxDecoder:
         return logits[0, 0]
 
     def step(self, token, position):
+        """Run one token through decode and retain its updated cache.
+
+        Inputs:
+            self: Instance providing the state and behavior described by this method.
+            token: Previously predicted token ID to consume.
+            position: Absolute cache write position within capacity and any saved prefix range.
+
+        Output:
+            mx.array: Vocabulary logits predicting the token after the supplied token.
+            Synchronization: Materializes cache/logits here only if sync_decode is enabled.
+
+        Errors:
+            ValueError: Position exceeds cache capacity or saved prefix trace coverage.
+
+        Side effects:
+            self.cache: Replaced with returned cache tensors; requires an earlier prefill.
+        """
         if not 0 <= position < self.capacity:
             raise ValueError("decode position exceeds the cache capacity")
         if self.prefix_position_range is not None:
@@ -72,7 +143,17 @@ class MlxDecoder:
 
 
 def load_decoder(directory, *, sync_decode=False):
-    """Load one shared archive or the legacy pair of graph files."""
+    """Load one shared archive or the legacy pair of graph files.
+
+    Inputs:
+        directory: Artifact directory containing manifest.json and shared or legacy graph files.
+        sync_decode: Request explicit synchronization after each decode call.
+
+    Output:
+        decoder: Configured MlxDecoder; call prefill before step to initialize its cache.
+        metadata: Parsed manifest describing input shapes, capacity, and supported trace
+            variants.
+    """
     directory = Path(directory)
     metadata = json.loads((directory / "manifest.json").read_text())
     if "graph_archive" in metadata:

@@ -4,6 +4,21 @@ import numpy as np
 
 
 def check_metal_gpu():
+    """Verify GPU access with an evaluated MLX matrix-product probe.
+
+    Inputs:
+        None: Takes no explicit arguments.
+
+    Output:
+        None: Metal is available and a small GPU matrix product matches its expected value.
+
+    Errors:
+        RuntimeError: Metal is unavailable or the probe result is incorrect; MLX initialization
+            errors may also propagate.
+
+    Side effects:
+        stdout: Prints a success message after the probe passes.
+    """
     import mlx.core as mx
 
     if not mx.metal.is_available():

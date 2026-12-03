@@ -33,10 +33,35 @@ def generate_greedy(
     on_token: Callable[[int], None] | None = None,
     use_cache=True,
 ):
-    """Generate one sequence; optionally verify each step against unpadded PyTorch.
+    """Generate one sequence; optionally verify each step against unpadded PyTorch.  Cached
+        generation exports the prompt pass and the one-token decode pass separately. The
+        uncached path replays a right-padded full-context graph.
 
-    Cached generation exports the prompt pass and the one-token decode pass
-    separately. The uncached path replays a right-padded full-context graph.
+    Inputs:
+        model: PyTorch causal language model whose forward computation is retained for capture.
+        prompt_ids: Nonempty prompt token IDs within the model vocabulary.
+        max_new_tokens: Nonnegative limit on generated tokens, excluding the prompt.
+        context_length: Total token capacity; None uses prompt length plus max_new_tokens.
+        eos_token_ids: Single EOS ID or iterable of EOS IDs; empty disables EOS stopping.
+        compare: Check every generated step against unpadded PyTorch logits and token choices.
+        on_token: Optional callback invoked with each generated token ID, including EOS.
+        use_cache: Use prefill/decode KV cache; False replays a padded full-context graph.
+
+    Output:
+        GenerationResult.token_ids: Generated IDs only, including EOS if it was selected.
+        GenerationResult.stop_reason: "eos" for an EOS stop, otherwise "length".
+        GenerationResult.max_logit_error: Maximum checked absolute error, or None when
+            compare=False.
+        max_new_tokens=0: Returns no tokens without GPU execution; comparison error is 0.0 if
+            enabled.
+
+    Errors:
+        ValueError: Invalid tokens, limits, or capacity. RuntimeError: Nonfinite logits/GPU
+            failure. AssertionError: Reference comparison differs.
+
+    Side effects:
+        model: Switched to evaluation mode for nonzero generation; on_token runs after each
+            selected token.
     """
     prompt = list(prompt_ids)
     if not prompt:

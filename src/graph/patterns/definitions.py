@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 import torch
 
-from ..types import PatternFunction, ShapeSpec
+from ..types import PatternFn, ShapeSpec
 
 
 @dataclass(frozen=True)
@@ -21,13 +21,24 @@ class Definition:
     shape arithmetic, whose values are resolved from the model during matching.
     """
     name: str
-    function: PatternFunction
+    function: PatternFn
     examples: tuple[torch.Tensor, ...]
     dynamic_shapes: tuple[ShapeSpec, ...] | None = None
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: torch.Tensor) -> torch.Tensor:
-    """Normalize each last-axis feature vector, then apply its learned scale."""
+    """Normalize each last-axis feature vector, then apply its learned scale.
+
+    Inputs:
+        x: PyTorch feature tensor normalized along its final axis.
+        weight: Learned per-feature scale tensor.
+        epsilon: Scalar tensor keeping epsilon as a placeholder during export.
+
+    Output:
+        torch.Tensor: Weighted RMS-normalized features with x.shape.
+        Tracing: Returns a PyTorch tensor; this function defines the source template, not an MLX
+            replacement.
+    """
     squared = x.square()
     mean_square = squared.mean(dim=-1, keepdim=True)
     inverse_rms = torch.rsqrt(mean_square + epsilon)
@@ -36,49 +47,142 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, epsilon: torch.Tensor) -> to
 
 
 def swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    """Apply SiLU to the gate and multiply the corresponding up-projection values."""
+    """Apply SiLU to the gate and multiply the corresponding up-projection values.
+
+    Inputs:
+        gate: PyTorch gating tensor.
+        up: PyTorch up-projection values multiplied by the activated gate.
+
+    Output:
+        torch.Tensor: Elementwise SiLU(gate) * up with broadcast result shape.
+        Tracing: Returns a PyTorch tensor; this function defines the source template, not an MLX
+            replacement.
+    """
     return torch.nn.functional.silu(gate) * up
 
 
 def rotary_half(x: torch.Tensor, cosines: torch.Tensor, sines: torch.Tensor) -> torch.Tensor:
-    """Describe half-vector RoPE rotation with externally computed angle tables."""
+    """Describe half-vector RoPE rotation with externally computed angle tables.
+
+    Inputs:
+        x: PyTorch tensor whose final feature axis is divided into two halves.
+        cosines: Broadcastable precomputed cosine table.
+        sines: Broadcastable precomputed sine table.
+
+    Output:
+        torch.Tensor: x * cosines + rotated_half(x) * sines.
+        Tracing: Returns a PyTorch tensor; this function defines the source template, not an MLX
+            replacement.
+    """
     half = x.shape[-1] // 2
     rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
     return x * cosines + rotated * sines
 
 
 def softcap_mask(scores: torch.Tensor, mask: torch.Tensor, cap: torch.Tensor) -> torch.Tensor:
-    """Bound scores smoothly before adding the attention mask."""
+    """Bound scores smoothly before adding the attention mask.
+
+    Inputs:
+        scores: PyTorch attention scores.
+        mask: Broadcastable additive attention mask.
+        cap: Scalar tensor controlling the smooth cap and captured as a pattern input.
+
+    Output:
+        torch.Tensor: tanh(scores / cap) * cap + mask.
+        Tracing: Returns a PyTorch tensor; this function defines the source template, not an MLX
+            replacement.
+    """
     return torch.tanh(scores / cap) * cap + mask
 
 
 def masked_attention(scores: torch.Tensor, mask: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-    """Describe the attention tail with an additive mask and last-axis softmax."""
+    """Describe the attention tail with an additive mask and last-axis softmax.
+
+    Inputs:
+        scores: PyTorch attention scores before additive masking.
+        mask: Broadcastable additive score mask.
+        value: PyTorch values multiplied by the softmax probabilities.
+
+    Output:
+        torch.Tensor: softmax(scores + mask, dim=-1) @ value.
+        Tracing: Returns a PyTorch tensor; this function defines the source template, not an MLX
+            replacement.
+    """
     return torch.softmax(scores + mask, dim=-1) @ value
 
 
 def unmasked_attention(scores: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-    """Describe the attention tail when its visible keys need no explicit mask."""
+    """Describe the attention tail when its visible keys need no explicit mask.
+
+    Inputs:
+        scores: PyTorch scores normalized along their last axis.
+        value: PyTorch values multiplied by the probabilities.
+
+    Output:
+        torch.Tensor: softmax(scores, dim=-1) @ value.
+        Tracing: Returns a PyTorch tensor; this function defines the source template, not an MLX
+            replacement.
+    """
     return torch.softmax(scores, dim=-1) @ value
 
 
 def query_key(query: torch.Tensor, key: torch.Tensor) -> torch.Tensor:
-    """Form attention scores by contracting query and key feature dimensions."""
+    """Form attention scores by contracting query and key feature dimensions.
+
+    Inputs:
+        query: PyTorch query tensor.
+        key: PyTorch key tensor whose last two axes are transposed.
+
+    Output:
+        torch.Tensor: Query/key scores from query @ key.transpose(-1, -2).
+        Tracing: Returns a PyTorch tensor; this function defines the source template, not an MLX
+            replacement.
+    """
     return query @ key.transpose(-1, -2)
 
 
 def score_multiply(scores: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Capture one multiplicative factor in a potentially longer scaling chain."""
+    """Capture one multiplicative factor in a potentially longer scaling chain.
+
+    Inputs:
+        scores: PyTorch score tensor or inner scaling-chain result.
+        scale: Scalar tensor multiplier/divisor retained as a template input.
+
+    Output:
+        torch.Tensor: scores * scale; constant validity is checked during attention selection.
+        Tracing: Returns a PyTorch tensor; this function defines the source template, not an MLX
+            replacement.
+    """
     return scores * scale
 
 
 def score_divide(scores: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Capture one divisor while keeping its value available for validation."""
+    """Capture one divisor while keeping its value available for validation.
+
+    Inputs:
+        scores: PyTorch score tensor or inner scaling-chain result.
+        scale: Scalar tensor multiplier/divisor retained as a template input.
+
+    Output:
+        torch.Tensor: scores / scale; constant validity is checked during attention selection.
+        Tracing: Returns a PyTorch tensor; this function defines the source template, not an MLX
+            replacement.
+    """
     return scores / scale
 
 
 def repeat_kv(source: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
-    """Describe contiguous KV-head repetition using the query's head ratio."""
+    """Describe contiguous KV-head repetition using the query's head ratio.
+
+    Inputs:
+        source: PyTorch KV tensor [batch, kv_heads, tokens, width].
+        query: PyTorch query tensor whose head count determines the repetition factor.
+
+    Output:
+        torch.Tensor: KV tensor with each head repeated contiguously to the query head count.
+        Tracing: Returns a PyTorch tensor; this function defines the source template, not an MLX
+            replacement.
+    """
     batch, heads, length, width = source.shape
     groups = query.shape[1] // heads
     expanded = source.unsqueeze(2).expand(batch, heads, groups, length, width)
@@ -86,7 +190,15 @@ def repeat_kv(source: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
 
 
 def definitions() -> tuple[Definition, ...]:
-    """Create the complete catalog used by each incremental build preflight."""
+    """Create the complete catalog used by each incremental build preflight.
+
+    Inputs:
+        None: Takes no explicit arguments.
+
+    Output:
+        tuple[Definition, ...]: Complete catalog of ten patterns with tracing examples and
+            optional symbolic dimensions.
+    """
     # Dimension bounds make tracing well-defined. Replacement checks and evaluated
     # shape expressions determine which concrete model shapes can use each kernel.
     batch = torch.export.Dim("batch", min=1, max=16)

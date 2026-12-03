@@ -16,10 +16,40 @@ def build_artifact(
     optimize_attention=True, optimize_transformer=True, implicit_causal_prefill=True,
     optimize_bias=True, active_prefix=False, prefix_decode_steps=31,
 ):
-    """Write one archive for the fixed prompt shape and its supported decode shapes.
+    """Write one archive for the fixed prompt shape and its supported decode shapes.  The manifest
+        records how to prepare inputs for the traces. Stage the archive and manifest together so
+        a failed capture leaves no partial artifact.
 
-    The manifest records how to prepare inputs for the traces. Stage the
-    archive and manifest together so a failed capture leaves no partial artifact.
+    Inputs:
+        model: PyTorch causal language model whose forward computation is retained for capture.
+        output: New artifact directory; must not already exist.
+        prompt_length: Positive fixed number of prompt tokens, smaller than capacity.
+        capacity: Maximum number of token positions reserved in each key/value cache.
+        model_id: Model identifier recorded in the manifest.
+        revision: Optional checkpoint revision recorded in the manifest.
+        optimize_attention: Enable recognition and fusion of supported attention computations.
+        optimize_transformer: Enable RMSNorm, rotary, SwiGLU, and soft-cap graph rewrites.
+        implicit_causal_prefill: Request implicit causal prefill masking; requires attention
+            fusion to take effect.
+        optimize_bias: Use addmm for linear bias; False keeps a separate addition for
+            comparison.
+        active_prefix: Use visible-prefix position indices instead of a full-capacity additive
+            mask.
+        prefix_decode_steps: Positive count of prefix decode positions to trace, capped by
+            capacity.
+
+    Output:
+        dict: Published manifest containing model identity, trace modes, fusion counts, and
+            build time.
+        active_prefix=True: Records a half-open prefix_position_range; only those decode
+            positions are saved.
+
+    Errors:
+        ValueError: Existing output, invalid context bounds, or incompatible prefix options.
+            RuntimeError: Prefix attention/slices are not fused in every layer.
+
+    Side effects:
+        output: Publishes model.mlxfn and manifest.json together after successful staged export.
     """
     output = Path(output)
     if output.exists():
@@ -73,6 +103,17 @@ def build_artifact(
         def graph(*inputs):
             # Decode also receives the previous KV tensors, so its signature
             # is distinct from prefill even when the prompt is one token.
+            """Dispatch archive tracing to prefill or decode by argument count.
+
+            Inputs:
+                inputs: MLX prompt inputs or token/position/attention inputs followed by prior-
+                    cache arrays.
+
+            Output:
+                tuple: Logits and flat key/value tensors from the selected executor.
+                Dispatch: Prompt argument count selects prefill; the extra cache arguments
+                    select decode.
+            """
             if len(inputs) == len(prompt_inputs):  # Dispatch by argument count while tracing the archive.
                 return prefill(*inputs)
             return decode(*inputs)

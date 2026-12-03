@@ -13,11 +13,20 @@ from ..types import FusionCounts, RewriteRule
 
 
 def rewrite_graph(graph: Graph, rules: Sequence[RewriteRule]) -> tuple[Graph, FusionCounts]:
-    """Apply the first matching rule at each node on a copy of the capture.
+    """Apply the first matching rule at each node on a copy of the capture.  Selectors return
+        replacement inputs and internal nodes in consumer-first order. The final candidate node
+        is replaced here. Internal nodes with other consumers remain available to those parts of
+        the original computation.
 
-    Selectors return replacement inputs and internal nodes in consumer-first
-    order. The final candidate node is replaced here. Internal nodes with other
-    consumers remain available to those parts of the original computation.
+    Inputs:
+        graph: Captured FX graph copied before applying any changes.
+        rules: Ordered (selector, replacement callable) pairs; the first eligible rule wins at
+            each node.
+
+    Output:
+        graph: Rewritten deep copy with each replaced anchor rewired to its replacement.
+        counts: Substituted-site counts by replacement callable name, including zero counts.
+        Shared-node case: Internal nodes with remaining users survive cleanup.
     """
     graph = deepcopy(graph)  # Keep the original PyTorch export executable for comparisons.
     counts = {replacement.__name__: 0 for _, replacement in rules}

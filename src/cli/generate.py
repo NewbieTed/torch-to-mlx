@@ -9,6 +9,17 @@ from ..models.qwen2 import MODEL_ID, MODEL_REVISION, TOKEN_IDS, load_model
 
 
 def main(argv=None):
+    """Generate text or tiny-model tokens using the requested inference options.
+
+    Inputs:
+        argv: Command-line argument strings excluding the executable name; None reads process
+            arguments.
+
+    Output:
+        None: Prints generated IDs, optional decoded text, stop reason, and comparison results.
+        Help/invalid arguments: argparse exits via SystemExit; failed execution propagates its
+            error.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prompt", help="User message, or literal text with --raw-prompt")
     parser.add_argument("--raw-prompt", action="store_true", help="Omit the instruct chat template")

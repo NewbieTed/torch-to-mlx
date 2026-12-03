@@ -31,10 +31,15 @@ _SQUARE_DTYPES = {torch.float16, torch.bfloat16, torch.float32, torch.float64}
 
 
 def _arguments(node: Node) -> None:
-    """Put named positional arguments in schema order and omit default options.
+    """Put named positional arguments in schema order and omit default options.  Nondefault
+        keyword-only options remain visible to the matcher, which can reject a computation whose
+        options differ from its traced pattern.
 
-    Nondefault keyword-only options remain visible to the matcher, which can
-    reject a computation whose options differ from its traced pattern.
+    Inputs:
+        node: Supported ATen call node whose arguments are normalized in place.
+
+    Output:
+        None: Updates node.args and node.kwargs; retains nondefault keyword-only options.
     """
     positional = list(node.args)
     keywords = dict(node.kwargs)
@@ -66,10 +71,16 @@ def _arguments(node: Node) -> None:
 
 
 def canonicalize(graph: Graph) -> Graph:
-    """Return a normalized copy while retaining value semantics and arithmetic order.
+    """Return a normalized copy while retaining value semantics and arithmetic order.  Shape
+        metadata resolves axes, while dtype metadata proves precision-sensitive equivalences.
+        The original export remains available for PyTorch checks.
 
-    Shape metadata resolves axes, while dtype metadata proves precision-sensitive
-    equivalences. The original export remains available for PyTorch checks.
+    Inputs:
+        graph: Captured FX graph with tensor metadata used to prove supported equivalences.
+
+    Output:
+        Graph: Normalized deep copy; original graph is unchanged and unsupported forms remain
+            intact.
     """
     graph = deepcopy(graph)
     for node in tuple(graph.nodes):

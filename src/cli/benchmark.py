@@ -13,6 +13,18 @@ from ..runtime.decoder import load_decoder
 
 
 def native_decoder(snapshot):
+    """Load a native MLX-LM baseline matching the saved-graph benchmark interface.
+
+    Inputs:
+        snapshot: Local unquantized Qwen2 checkpoint directory for MLX-LM.
+
+    Output:
+        NativeDecoder: FP32 cached decoder exposing prefill and step; prefill must initialize
+            its cache first.
+
+    Errors:
+        ValueError: Checkpoint is quantized or is not Qwen2; model loading errors propagate.
+    """
     from mlx_lm.models.cache import make_prompt_cache
     from mlx_lm.utils import load_model
 
@@ -25,13 +37,45 @@ def native_decoder(snapshot):
 
     class NativeDecoder:
         def prefill(self, prompt):
+            """Reset the native prompt cache and run prefill.
+
+            Inputs:
+                self: Instance providing the state and behavior described by this method.
+                prompt: Flat prompt token-ID sequence.
+
+            Output:
+                mx.array: Vocabulary logits at the final prompt position.
+
+            Side effects:
+                self.cache: Replaced with fresh per-layer MLX-LM cache objects.
+            """
             self.cache = make_prompt_cache(model)
             return self.logits(prompt)
 
         def step(self, token, position):
+            """Advance the native decoder by one token.
+
+            Inputs:
+                self: Instance providing the state and behavior described by this method.
+                token: Previously selected token ID to consume.
+                position: Absolute decode position; unused because native cache objects track
+                    their own positions.
+
+            Output:
+                mx.array: Vocabulary logits predicting the next token.
+            """
             return self.logits([token])
 
         def logits(self, tokens):
+            """Compute final-token logits while advancing native cache state.
+
+            Inputs:
+                self: Instance providing the state and behavior described by this method.
+                tokens: Flat token-ID sequence appended to the current native cache.
+
+            Output:
+                mx.array: Final-position vocabulary logits; earlier positions are not projected.
+            """
             hidden = model.model(mx.array([tokens]), cache=self.cache)
             # Like the exported graphs, project only the final hidden state.
             return head(hidden[:, -1:, :])[0, 0]
@@ -40,6 +84,22 @@ def native_decoder(snapshot):
 
 
 def measure(decoder, prompt, count):
+    """Time first-token latency and subsequent cached greedy decoding.
+
+    Inputs:
+        decoder: Native or saved decoder exposing prefill(prompt) and step(token, position).
+        prompt: Nonempty flat token-ID prompt sequence.
+        count: Number of greedy tokens to measure; caller must supply at least two.
+
+    Output:
+        generated: List of exactly count selected token IDs; EOS does not stop this benchmark.
+        first_token_seconds: Elapsed prefill and first-token selection time.
+        decode_tokens_per_second: Rate for the remaining count - 1 token steps.
+
+    Side effects:
+        decoder: Prefill resets cache, then decode advances it; token host reads synchronize
+            execution.
+    """
     start = perf_counter()
     token = mx.argmax(decoder.prefill(prompt)).item()
     first = perf_counter()
@@ -51,6 +111,17 @@ def measure(decoder, prompt, count):
 
 
 def main(argv=None):
+    """Benchmark greedy prefill/decode latency and throughput for the selected backend.
+
+    Inputs:
+        argv: Command-line argument strings excluding the executable name; None reads process
+            arguments.
+
+    Output:
+        None: Prints JSON measurements and generated IDs; does not return benchmark data.
+        Help/invalid arguments: argparse exits via SystemExit; failed execution propagates its
+            error.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     backend = parser.add_mutually_exclusive_group(required=True)
     backend.add_argument("--saved", type=Path)

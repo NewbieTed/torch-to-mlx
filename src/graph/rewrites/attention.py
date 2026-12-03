@@ -9,7 +9,7 @@ import torch
 from torch.fx import Graph, Node
 
 from ..patterns.attention import match_attention
-from ..types import AttentionRewriteMatch, ConstantBuffers, PatternSet, RewriteMatch, Shape
+from ..types import AttentionRewriteMatch, SourceTensorMap, PatternSet, RewriteMatch, Shape
 from ..metadata import tensor_dtype, tensor_shape
 from .utils import rewrite_graph
 
@@ -21,7 +21,19 @@ def fused_attention(
     scale: float,
     mask: mx.array | Literal['causal'] | None,
 ) -> mx.array:
-    """Execute recognized eager attention with its fully masked-row semantics."""
+    """Execute recognized eager attention with its fully masked-row semantics.
+
+    Inputs:
+        query: Resolved MLX queries [batch, query_heads, query_tokens, width].
+        key: Resolved MLX keys [batch, kv_heads, key_tokens, width].
+        value: Resolved MLX values with the validated key layout.
+        scale: Constant multiplier applied to query/key scores.
+        mask: Additive MLX mask, "causal" for implicit masking, or None for unmasked attention.
+
+    Output:
+        mx.array: Attention result with the validated query shape.
+        Fully masked additive rows: Return NaNs to match decomposed eager softmax semantics.
+    """
     result = mx.fast.scaled_dot_product_attention(  # Fuse scores, masking, softmax, and value reduction.
         query, key, value, scale=scale, mask=mask,
     )
@@ -32,12 +44,21 @@ def fused_attention(
     return result
 
 
-def _select_attention(node: Node, patterns: PatternSet, buffers: ConstantBuffers) -> AttentionRewriteMatch | None:
-    """Return fast-attention arguments only for compatible FP32 head layouts.
+def _select_attention(node: Node, patterns: PatternSet, buffers: SourceTensorMap) -> AttentionRewriteMatch | None:
+    """Return fast-attention arguments only for compatible FP32 head layouts.  Pattern recognition
+        supplies the mathematical structure. These checks verify that grouped KV heads, feature
+        widths, output shape, and mask broadcasting satisfy this replacement's requirements.
 
-    Pattern recognition supplies the mathematical structure. These checks verify
-    that grouped KV heads, feature widths, output shape, and mask broadcasting
-    satisfy this replacement's requirements.
+    Inputs:
+        node: Candidate model FX output anchor for decomposed attention.
+        patterns: Prepared named matchers from one complete pattern-build snapshot.
+        buffers: Exported placeholder names mapped to known source buffers and tensor constants.
+
+    Output:
+        AttentionRewriteMatch: Ordered original FX arguments and internal nodes eligible for
+            cleanup.
+        None: Structure, FP32 dtypes, grouped-head layout, output shape, or mask broadcasting is
+            ineligible.
     """
     match = match_attention(node, patterns, buffers)
     if match is None:
@@ -79,18 +100,41 @@ def _select_attention(node: Node, patterns: PatternSet, buffers: ConstantBuffers
 def fuse_attention(
     graph: Graph,
     patterns: PatternSet,
-    constant_buffers: ConstantBuffers | None = None,
+    constant_buffers: SourceTensorMap | None = None,
 ) -> tuple[Graph, int]:
-    """Apply attention selection and return the rewritten graph and site count.
+    """Apply attention selection and return the rewritten graph and site count.  Captured constant
+        buffers can prove a mask is exactly causal. Runtime masks keep their supplied values
+        because they may encode additional restrictions.
 
-    Captured constant buffers can prove a mask is exactly causal. Runtime masks
-    keep their supplied values because they may encode additional restrictions.
+    Inputs:
+        graph: FX model graph to copy and optimize.
+        patterns: Prepared named matchers from one complete pattern-build snapshot.
+        constant_buffers: Optional known source tensor map; None disables proofs requiring
+            stored tensor contents.
+
+    Output:
+        graph: Rewritten copy; input graph is preserved.
+        count: Number of attention output sites replaced; zero if none are eligible.
     """
     buffers = {} if constant_buffers is None else constant_buffers
     causal = {}
 
     def match_causal(node: Node) -> RewriteMatch | None:
-        """Choose implicit causal masking only after verifying the captured mask."""
+        """Choose implicit causal masking only after verifying the captured mask.
+
+        Inputs:
+            node: Candidate FX attention output anchor inspected with enclosing patterns and
+                buffers.
+
+        Output:
+            RewriteMatch: Validated attention arguments and original cleanup nodes.
+            Causal case: Uses literal "causal" only when a known square mask is proven exactly
+                causal.
+            None: Candidate is not eligible for fast attention.
+
+        Side effects:
+            causal: Memoizes proofs by source mask placeholder name within this rewrite pass.
+        """
         matched = _select_attention(node, patterns, buffers)
         if matched is None:
             return None

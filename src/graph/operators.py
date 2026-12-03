@@ -15,7 +15,7 @@ from torch.fx import Node
 
 from .rewrites.attention import fused_attention
 from .rewrites.transformer import TRANSFORMER_RULES
-from .types import AllocationOptions, LoweredValue, Lowering, MlxOperand, NumericScalar
+from .types import AllocationOptions, LoweredValue, LoweringFn, MlxOperand, NumericScalar
 
 
 DTYPES: dict[torch.dtype, mx.Dtype] = {
@@ -31,19 +31,49 @@ class UnsupportedGraphError(ValueError):
 
 
 def _linear(x: mx.array, weight: mx.array, bias: mx.array | None = None) -> mx.array:
-    """Apply PyTorch linear weights stored as [output_features, input_features]."""
+    """Apply PyTorch linear weights stored as [output_features, input_features].
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        weight: MLX weight matrix stored as [output_features, input_features].
+        bias: Optional output-feature bias; None omits bias addition.
+
+    Output:
+        mx.array: Linear projection with trailing output-feature dimension.
+    """
     w = mx.swapaxes(weight, -1, -2)  # PyTorch stores weights as [out, in].
     return mx.matmul(x, w) if bias is None else mx.addmm(bias, x, w)  # Fuse the bias into the matmul.
 
 
 def _linear_unfused(x: mx.array, weight: mx.array, bias: mx.array | None = None) -> mx.array:
-    """Keep the separate bias addition for benchmark comparisons."""
+    """Keep the separate bias addition for benchmark comparisons.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        weight: MLX weight matrix stored as [output_features, input_features].
+        bias: Optional output-feature bias; None omits bias addition.
+
+    Output:
+        mx.array: Projection followed by a separate bias addition when bias is present.
+    """
     result = mx.matmul(x, mx.swapaxes(weight, -1, -2))
     return result if bias is None else result + bias
 
 
 def _addmm(bias: mx.array, mat1: mx.array, mat2: mx.array, *, beta: float = 1, alpha: float = 1) -> mx.array:
-    """Preserve scaled bias/product semantics, including ignored bias at beta=0."""
+    """Preserve scaled bias/product semantics, including ignored bias at beta=0.
+
+    Inputs:
+        bias: Broadcastable addend, ignored entirely when beta is zero.
+        mat1: Left matrix operand.
+        mat2: Right matrix operand.
+        beta: Multiplier for the bias/addend.
+        alpha: Multiplier for the matrix product.
+
+    Output:
+        mx.array: beta * bias + alpha * (mat1 @ mat2).
+        beta=0: Returns only the scaled product, ignoring even NaN/Inf bias values.
+    """
     if beta == 0:
         # PyTorch ignores the bias entirely at beta=0, including any NaNs or infinities.
         product = mx.matmul(mat1, mat2)
@@ -59,7 +89,24 @@ def _layer_norm(
     eps: float = 1e-05,
     cudnn_enable: bool = True,
 ) -> mx.array:
-    """Normalize trailing axes, flattening them for MLX's last-axis primitive."""
+    """Normalize trailing axes, flattening them for MLX's last-axis primitive.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        normalized_shape: Trailing input dimensions jointly normalized.
+        weight: Optional learned scale with normalized_shape; None applies no learned scaling.
+        bias: Optional learned offset with normalized_shape; None applies no learned offset.
+        eps: Stabilizing constant added to the normalization variance.
+        cudnn_enable: Captured compatibility flag; does not select a backend in MLX.
+
+    Output:
+        mx.array: Normalized output with the same shape as x; multiple normalized axes are
+            flattened temporarily.
+
+    Errors:
+        UnsupportedGraphError: Normalized shape or affine tensor shapes do not match the
+            trailing input axes.
+    """
     shape = tuple(normalized_shape)
     if not shape or x.shape[-len(shape):] != shape:
         raise UnsupportedGraphError("LayerNorm shape must match the trailing input axes")
@@ -77,7 +124,18 @@ def _layer_norm(
 
 
 def _gelu(x: mx.array, *, approximate: Literal['none', 'tanh'] = 'none') -> mx.array:
-    """Choose the MLX GELU formula matching the captured approximation mode."""
+    """Choose the MLX GELU formula matching the captured approximation mode.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        approximate: Captured GELU mode: "none" for erf or "tanh" for the approximation.
+
+    Output:
+        mx.array: Elementwise GELU using the requested formula.
+
+    Errors:
+        UnsupportedGraphError: Approximation mode is neither "none" nor "tanh".
+    """
     if approximate == "none":
         return nn.gelu(x)  # Use MLX's error-function GELU for the exact PyTorch variant.
     if approximate == "tanh":
@@ -92,13 +150,39 @@ def _embedding(
     scale_grad_by_freq: bool = False,
     sparse: bool = False,
 ) -> mx.array:
-    """Look up token rows in the embedding table."""
+    """Look up token rows in the embedding table.
+
+    Inputs:
+        weight: Embedding table with vocabulary rows.
+        indices: Integer MLX token indices selecting table rows.
+        padding_idx: Captured padding row option; forward still selects the stored row.
+        scale_grad_by_freq: Gradient-only option, unused in inference.
+        sparse: Gradient-only option, unused in inference.
+
+    Output:
+        mx.array: Selected embedding rows, with the table feature dimensions appended to
+            indices.shape.
+    """
     # These options affect gradients only. Embedding forward is row selection.
     return mx.take(weight, indices, axis=0)  # Gather one embedding row per token.
 
 
 def _slice(x: mx.array, dim: int = 0, start: int | None = None, end: int | None = None, step: int = 1) -> mx.array:
-    """Normalize Python slice bounds before applying them to an MLX tensor."""
+    """Normalize Python slice bounds before applying them to an MLX tensor.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        dim: Axis to slice.
+        start: Inclusive start; None uses the Python slice default.
+        end: Exclusive end; None/open-ended bounds are clamped to the axis length.
+        step: Positive slice stride fitting a 32-bit integer.
+
+    Output:
+        mx.array: Selected interval; normalized bounds may produce an empty result.
+
+    Errors:
+        UnsupportedGraphError: Step is nonpositive or exceeds the supported integer width.
+    """
     if step <= 0:
         raise UnsupportedGraphError("slice step must be positive")
     if step > 2**31 - 1:
@@ -111,7 +195,20 @@ def _slice(x: mx.array, dim: int = 0, start: int | None = None, end: int | None 
 
 
 def _expand(x: mx.array, size: Sequence[int], *, implicit: bool = False) -> mx.array:
-    """Resolve retained -1 extents and broadcast to the requested shape."""
+    """Resolve retained -1 extents and broadcast to the requested shape.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        size: Requested output extents; -1 retains an existing aligned input extent.
+        implicit: Captured ATen compatibility flag; does not alter MLX broadcast behavior.
+
+    Output:
+        mx.array: Broadcast input with retained extents resolved.
+
+    Errors:
+        UnsupportedGraphError: Requested rank is too small or a new leading axis uses -1;
+            incompatible broadcasts also fail.
+    """
     leading = len(size) - x.ndim
     if leading < 0 or -1 in size[:leading]:
         raise UnsupportedGraphError(f"invalid expand from {x.shape} to {size}")
@@ -120,12 +217,35 @@ def _expand(x: mx.array, size: Sequence[int], *, implicit: bool = False) -> mx.a
 
 
 def _split_at(x: mx.array, boundaries: Sequence[int], dim: int) -> tuple[mx.array, ...]:
-    """Return tuple outputs, preserving repeated boundaries and empty pieces."""
+    """Return tuple outputs, preserving repeated boundaries and empty pieces.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        boundaries: Ordered split offsets, including repeated offsets for empty pieces.
+        dim: Axis split at the supplied offsets.
+
+    Output:
+        tuple[mx.array, ...]: Pieces in order, preserving empty pieces.
+        Empty boundaries: Returns (x,) without splitting.
+    """
     return tuple(mx.split(x, boundaries, axis=dim)) if boundaries else (x,)
 
 
 def _split(x: mx.array, split_size: int, dim: int = 0) -> tuple[mx.array, ...]:
-    """Split by width while allowing a shorter final piece."""
+    """Split by width while allowing a shorter final piece.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        split_size: Width of each piece; zero is valid only for an empty split axis.
+        dim: Axis divided into pieces.
+
+    Output:
+        tuple[mx.array, ...]: Pieces of split_size, with a shorter final piece when needed.
+        Empty axis: Returns one empty piece.
+
+    Errors:
+        UnsupportedGraphError: Negative size or zero size on a nonempty axis.
+    """
     length = x.shape[dim]
     if split_size < 0 or (split_size == 0 and length != 0):
         raise UnsupportedGraphError("invalid split size")
@@ -134,7 +254,21 @@ def _split(x: mx.array, split_size: int, dim: int = 0) -> tuple[mx.array, ...]:
 
 
 def _split_sizes(x: mx.array, split_sizes: Sequence[int], dim: int = 0) -> tuple[mx.array, ...]:
-    """Validate explicit lengths before translating them into split boundaries."""
+    """Validate explicit lengths before translating them into split boundaries.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        split_sizes: Nonnegative piece lengths summing exactly to the selected axis length.
+        dim: Axis divided according to split_sizes.
+
+    Output:
+        tuple[mx.array, ...]: Pieces matching each requested length, including zero-length
+            pieces.
+        Empty split_sizes: Returns () when the selected axis is empty.
+
+    Errors:
+        UnsupportedGraphError: Negative lengths or lengths do not sum to the axis length.
+    """
     if any(size < 0 for size in split_sizes) or sum(split_sizes) != x.shape[dim]:
         raise UnsupportedGraphError("split sizes must be nonnegative and sum to the axis length")
     if not split_sizes:
@@ -148,7 +282,20 @@ def _split_sizes(x: mx.array, split_sizes: Sequence[int], dim: int = 0) -> tuple
 
 
 def _chunk(x: mx.array, chunks: int, dim: int = 0) -> tuple[mx.array, ...]:
-    """Derive PyTorch's chunk width, which can yield fewer outputs than requested."""
+    """Derive PyTorch's chunk width, which can yield fewer outputs than requested.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        chunks: Positive requested number of pieces.
+        dim: Axis divided into chunks.
+
+    Output:
+        tuple[mx.array, ...]: Near-equal pieces; may contain fewer than chunks outputs.
+        Empty axis: Returns chunks empty arrays.
+
+    Errors:
+        UnsupportedGraphError: chunks is nonpositive.
+    """
     if chunks <= 0:
         raise UnsupportedGraphError("chunk count must be positive")
     length = x.shape[dim]
@@ -159,14 +306,39 @@ def _chunk(x: mx.array, chunks: int, dim: int = 0) -> tuple[mx.array, ...]:
 
 
 def _tuple_getitem(values: Sequence[LoweredValue], index: int) -> LoweredValue:
-    """Unpack a multi-output graph value using a captured integer index."""
+    """Unpack a multi-output graph value using a captured integer index.
+
+    Inputs:
+        values: Resolved tuple/list returned by a multi-output operator.
+        index: Static Python integer index; negative indices follow Python indexing.
+
+    Output:
+        LoweredValue: Selected entry, which may itself be a container or scalar.
+
+    Errors:
+        UnsupportedGraphError: Not a tuple/list or index is not a static int. IndexError: Index
+            is out of range.
+    """
     if not isinstance(values, (tuple, list)) or type(index) is not int:
         raise UnsupportedGraphError("getitem requires a tuple or list and a static integer index")
     return values[index]  # Select a prior graph output without launching a GPU kernel.
 
 
 def _source_options(layout: torch.layout | None, device: torch.device | None, pin_memory: bool | None) -> None:
-    """Validate the source CPU layout/device options before MLX replay."""
+    """Validate the source CPU layout/device options before MLX replay.
+
+    Inputs:
+        layout: Source layout option; only None or torch.strided is supported.
+        device: Source device option; only None or CPU is supported, not an MLX placement
+            request.
+        pin_memory: Source host-pinning option; None/False is accepted and True is rejected.
+
+    Output:
+        None: Source allocation options are compatible with replay.
+
+    Errors:
+        UnsupportedGraphError: Non-strided layout, non-CPU source device, or pinned host memory.
+    """
     if layout not in (None, torch.strided) or device not in (None, torch.device("cpu")):
         raise UnsupportedGraphError(f"unsupported source layout or device: {layout}, {device}")
     if pin_memory:
@@ -174,7 +346,16 @@ def _source_options(layout: torch.layout | None, device: torch.device | None, pi
 
 
 def _arange(end: int | float, **options: Unpack[AllocationOptions]) -> mx.array:
-    """Supply the default start for the one-bound range overload."""
+    """Supply the default start for the one-bound range overload.
+
+    Inputs:
+        end: Exclusive range bound; start is implicitly zero.
+        options: Captured dtype/layout/device/pin_memory keyword options passed to
+            _arange_start.
+
+    Output:
+        mx.array: Unit-step range; integral bounds default to int64, floating bounds to float32.
+    """
     return _arange_start(0, end, **options)
 
 
@@ -187,7 +368,21 @@ def _arange_start(
     device: torch.device | None = None,
     pin_memory: bool | None = None,
 ) -> mx.array:
-    """Preserve integer versus floating default dtype inference for ranges."""
+    """Preserve integer versus floating default dtype inference for ranges.
+
+    Inputs:
+        start: Inclusive range bound.
+        end: Exclusive range bound; a nonincreasing range may be empty.
+        dtype: Optional source dtype; None infers int64 for integral bounds and float32
+            otherwise.
+        layout: Source layout option; only None or torch.strided is supported.
+        device: Source device option; only None or CPU is supported, not an MLX placement
+            request.
+        pin_memory: Source host-pinning option; None/False is accepted and True is rejected.
+
+    Output:
+        mx.array: Unit-step range with the inferred or requested supported dtype.
+    """
     _source_options(layout, device, pin_memory)
     if dtype is None:
         dtype = torch.int64 if isinstance(start, int) and isinstance(end, int) else torch.float32
@@ -203,7 +398,20 @@ def _full(
     device: torch.device | None = None,
     pin_memory: bool | None = None,
 ) -> mx.array:
-    """Allocate a filled tensor with the captured or inferred PyTorch dtype."""
+    """Allocate a filled tensor with the captured or inferred PyTorch dtype.
+
+    Inputs:
+        size: Concrete output dimensions; an empty sequence requests a scalar.
+        fill_value: Boolean, integer, or floating value filling every element.
+        dtype: Optional source dtype; None infers bool, int64, or float32 from the fill value.
+        layout: Source layout option; only None or torch.strided is supported.
+        device: Source device option; only None or CPU is supported, not an MLX placement
+            request.
+        pin_memory: Source host-pinning option; None/False is accepted and True is rejected.
+
+    Output:
+        mx.array: Filled tensor of the requested shape and mapped source dtype.
+    """
     _source_options(layout, device, pin_memory)
     if dtype is None:
         dtype = {bool: torch.bool, int: torch.int64, float: torch.float32}.get(type(fill_value))
@@ -221,7 +429,20 @@ def _new_ones(
     device: torch.device | None = None,
     pin_memory: bool | None = None,
 ) -> mx.array:
-    """Allocate ones with the source tensor's dtype unless explicitly overridden."""
+    """Allocate ones with the source tensor's dtype unless explicitly overridden.
+
+    Inputs:
+        x: MLX reference array supplying the default dtype.
+        size: Concrete output dimensions; an empty sequence requests a scalar.
+        dtype: Optional PyTorch dtype mapped through DTYPES; None retains the input dtype.
+        layout: Source layout option; only None or torch.strided is supported.
+        device: Source device option; only None or CPU is supported, not an MLX placement
+            request.
+        pin_memory: Source host-pinning option; None/False is accepted and True is rejected.
+
+    Output:
+        mx.array: Ones of the requested shape; inherits x.dtype unless dtype is supplied.
+    """
     _source_options(layout, device, pin_memory)
     return mx.ones(tuple(size), dtype=x.dtype if dtype is None else DTYPES[dtype])  # Inherit the source dtype.
 
@@ -237,7 +458,25 @@ def _cast(
     device: torch.device | None = None,
     pin_memory: bool | None = None,
 ) -> mx.array:
-    """Apply a supported dtype conversion after checking source allocation options."""
+    """Apply a supported dtype conversion after checking source allocation options.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        dtype: Optional PyTorch dtype mapped through DTYPES; None retains the input dtype.
+        non_blocking: Captured source transfer flag; no separate asynchronous-copy behavior is
+            implemented.
+        copy: Captured copy flag; storage identity/copy guarantees are outside stateless replay.
+        memory_format: Captured source memory-format option; physical PyTorch layout is not
+            reproduced.
+        layout: Source layout option; only None or torch.strided is supported.
+        device: Source device option; only None or CPU is supported, not an MLX placement
+            request.
+        pin_memory: Source host-pinning option; None/False is accepted and True is rejected.
+
+    Output:
+        mx.array: x converted to the mapped dtype.
+        dtype=None: Returns x unchanged; allocation options are still validated.
+    """
     _source_options(layout, device, pin_memory)
     return x if dtype is None else x.astype(DTYPES[dtype])  # Source device options were validated above.
 
@@ -250,7 +489,22 @@ def _to_device(
     copy: bool = False,
     memory_format: torch.memory_format | None = None,
 ) -> mx.array:
-    """Translate a captured source-device cast into the MLX dtype conversion."""
+    """Translate a captured source-device cast into the MLX dtype conversion.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        device: Captured source CPU device validated by _cast; execution uses the active MLX
+            device.
+        dtype: PyTorch target dtype mapped to its MLX equivalent.
+        non_blocking: Captured source transfer flag; no separate asynchronous-copy behavior is
+            implemented.
+        copy: Captured copy flag; storage identity/copy guarantees are outside stateless replay.
+        memory_format: Captured source memory-format option; physical PyTorch layout is not
+            reproduced.
+
+    Output:
+        mx.array: Dtype-converted value; does not move execution to the captured PyTorch device.
+    """
     # The captured CPU device describes the source graph. Replay still uses the active MLX device.
     return _cast(x, dtype, non_blocking, copy, memory_format, device=device)
 
@@ -263,7 +517,24 @@ def _assert_metadata(
     device: torch.device | None = None,
     layout: torch.layout | None = None,
 ) -> None:
-    """Verify captured shape/dtype assumptions and reject explicit stride checks."""
+    """Verify captured shape/dtype assumptions and reject explicit stride checks.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        size: Optional expected shape; None skips the shape assertion.
+        stride: Captured stride assertion; any non-None value is unsupported.
+        dtype: Optional expected source dtype; None skips the dtype assertion.
+        device: Source device option; only None or CPU is supported, not an MLX placement
+            request.
+        layout: Source layout option; only None or torch.strided is supported.
+
+    Output:
+        None: All supplied shape, dtype, device, and layout checks pass.
+
+    Errors:
+        UnsupportedGraphError: Metadata differs or explicit strides/source options are
+            unsupported.
+    """
     _source_options(layout, device, None)
     if size is not None and tuple(size) != x.shape:
         raise UnsupportedGraphError(f"expected shape {size}, got {x.shape}")
@@ -274,19 +545,50 @@ def _assert_metadata(
 
 
 def _dropout(x: mx.array, p: float, train: bool) -> mx.array:
-    """Preserve evaluation-mode values and reject stochastic training dropout."""
+    """Preserve evaluation-mode values and reject stochastic training dropout.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        p: Captured dropout probability; unused for evaluation-mode identity.
+        train: Must be False for deterministic inference replay.
+
+    Output:
+        mx.array: Original x unchanged in evaluation mode.
+
+    Errors:
+        UnsupportedGraphError: Training dropout was requested.
+    """
     if train:
         raise UnsupportedGraphError("training dropout is unsupported")
     return x  # Evaluation-mode dropout is an identity.
 
 
 def _add(x: mx.array, y: MlxOperand, *, alpha: float = 1) -> mx.array:
-    """Apply PyTorch's optional alpha to the second operand before addition."""
+    """Apply PyTorch's optional alpha to the second operand before addition.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        y: Broadcastable MLX array or numeric literal.
+        alpha: Multiplier applied to y before the arithmetic operation.
+
+    Output:
+        mx.array: Broadcast result of x + alpha * y.
+    """
     return add(x, y if alpha == 1 else y * alpha)
 
 
 def _sub(x: mx.array, y: MlxOperand, *, alpha: float = 1, dtype: mx.Dtype) -> mx.array:
-    """Subtract in the export's result dtype to preserve scalar promotion."""
+    """Subtract in the export's result dtype to preserve scalar promotion.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        y: Broadcastable MLX array or numeric literal.
+        alpha: Multiplier applied to y before the arithmetic operation.
+        dtype: Captured MLX result dtype used to promote operands before subtraction.
+
+    Output:
+        mx.array: Broadcast result of x - alpha * y.
+    """
     # Promote both operands before applying alpha so a narrower integer does not overflow early.
     x, y = mx.array(x, dtype=dtype), mx.array(y, dtype=dtype)
     return mx.subtract(x, y if alpha == 1 else y * alpha)
@@ -299,7 +601,18 @@ def _mean(
     *,
     dtype: torch.dtype | None = None,
 ) -> mx.array:
-    """Apply the requested dtype before reducing the specified axes."""
+    """Apply the requested dtype before reducing the specified axes.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        dim: Axes to reduce; None or an empty sequence reduces all axes.
+        keepdim: Retain reduced axes as length-one dimensions.
+        dtype: Optional source dtype applied before reduction; None keeps the input dtype.
+
+    Output:
+        mx.array: Mean over the selected axes, with dimensions retained only when keepdim is
+            True.
+    """
     return mx.mean(_cast(x, dtype), axis=tuple(dim) if dim else None, keepdims=keepdim)  # Cast before reducing.
 
 
@@ -310,7 +623,19 @@ def _diff(
     prepend: mx.array | None = None,
     append: mx.array | None = None,
 ) -> mx.array:
-    """Include optional endpoint tensors before taking adjacent differences."""
+    """Include optional endpoint tensors before taking adjacent differences.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        n: Order of repeated differences.
+        dim: Axis along which differences are taken.
+        prepend: Optional tensor concatenated before x on dim.
+        append: Optional tensor concatenated after x on dim.
+
+    Output:
+        mx.array: Differences after adding any endpoints.
+        n=0: Returns x unchanged and ignores prepend and append.
+    """
     if n == 0:
         return x  # PyTorch ignores the optional endpoints for zero differences.
     if prepend is not None or append is not None:
@@ -320,7 +645,17 @@ def _diff(
 
 
 def _cumsum(x: mx.array, dim: int, *, dtype: torch.dtype | None = None) -> mx.array:
-    """Preserve PyTorch's default int64 accumulation for integral inputs."""
+    """Preserve PyTorch's default int64 accumulation for integral inputs.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        dim: Axis along which cumulative sums are taken.
+        dtype: Optional accumulation dtype; None promotes boolean/integer inputs to int64.
+
+    Output:
+        mx.array: Cumulative sums in the selected dtype.
+        Scalar input: Returns the cast scalar without a cumulative-sum operation.
+    """
     if dtype is None and x.dtype in (mx.bool_, mx.int32, mx.int64):
         dtype = torch.int64  # PyTorch accumulates integer and boolean inputs in int64 by default.
     x = _cast(x, dtype)
@@ -328,13 +663,32 @@ def _cumsum(x: mx.array, dim: int, *, dtype: torch.dtype | None = None) -> mx.ar
 
 
 def _where(condition: mx.array, x: MlxOperand, y: MlxOperand, *, dtype: mx.Dtype) -> mx.array:
-    """Cast both branches to the captured result dtype before selection."""
+    """Cast both branches to the captured result dtype before selection.
+
+    Inputs:
+        condition: Broadcastable boolean MLX selection mask.
+        x: Array or numeric literal selected where condition is true.
+        y: Array or numeric literal selected where condition is false.
+        dtype: Captured MLX result dtype applied to both branches before selection.
+
+    Output:
+        mx.array: Broadcast selection with the captured result dtype.
+    """
     # A PyTorch scalar may promote differently than an MLX scalar, so use the captured result dtype.
     return mx.where(condition, mx.array(x, dtype=dtype), mx.array(y, dtype=dtype))
 
 
 def _softmax(x: mx.array, dim: int, dtype: torch.dtype | None = None) -> mx.array:
-    """Preserve the requested axis and dtype using precise MLX softmax."""
+    """Preserve the requested axis and dtype using precise MLX softmax.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        dim: Axis normalized into probabilities.
+        dtype: Optional source dtype applied before softmax; None preserves input dtype.
+
+    Output:
+        mx.array: Probabilities with the same shape as x, using precise MLX softmax.
+    """
     return mx.softmax(_cast(x, dtype), axis=dim, precise=True)  # Keep the requested softmax precision.
 
 
@@ -349,11 +703,31 @@ def _sdpa(
     scale: float | None = None,
     enable_gqa: bool = False,
 ) -> mx.array:
-    """Lower direct PyTorch SDPA while preserving its inference semantics.
+    """Lower direct PyTorch SDPA while preserving its inference semantics.  Compatible rank-four
+        layouts use MLX fast attention. Other batch layouts and value widths use a
+        matmul/softmax fallback. Rectangular causal masks follow PyTorch's upper-left alignment,
+        and fully excluded rows return zeros.
 
-    Compatible rank-four layouts use MLX fast attention. Other batch layouts
-    and value widths use a matmul/softmax fallback. Rectangular causal masks
-    follow PyTorch's upper-left alignment, and fully excluded rows return zeros.
+    Inputs:
+        query: MLX query tensor with trailing [query_tokens, feature_width] dimensions.
+        key: MLX key tensor with trailing [key_tokens, feature_width] dimensions.
+        value: MLX value tensor with trailing [key_tokens, value_width] dimensions.
+        attn_mask: Optional broadcastable boolean allow-mask or floating additive score mask.
+        dropout_p: Inference dropout probability; must be zero.
+        is_causal: Apply upper-left causal masking; cannot accompany an explicit mask.
+        scale: Score multiplier; None uses query feature width ** -0.5.
+        enable_gqa: Allow compatible grouped-query heads, repeating KV heads in the fallback
+            path.
+
+    Output:
+        mx.array: Attention output with query positions and value feature width.
+        Fully excluded rows: Return zeros; rectangular causal masks use upper-left alignment.
+        Layout variants: Compatible rank-four inputs use fast attention; others use
+            matmul/softmax.
+
+    Errors:
+        UnsupportedGraphError: Dropout, conflicting mask options, or incompatible grouped head
+            counts.
     """
     if dropout_p != 0:
         raise UnsupportedGraphError("SDPA with dropout is unsupported")
@@ -408,7 +782,18 @@ def _sdpa(
 
 
 def _index_copy(x: mx.array, dim: int, index: mx.array, source: mx.array) -> mx.array:
-    """Return a cache update as a new value, scattering along the token axis."""
+    """Return a cache update as a new value, scattering along the token axis.
+
+    Inputs:
+        x: Existing MLX cache buffer, retained as a functional input.
+        dim: Axis whose indexed positions are replaced.
+        index: One-dimensional integer destination positions.
+        source: New tensor values written at index positions.
+
+    Output:
+        mx.array: Updated cache value; callers must carry this returned value to subsequent
+            steps.
+    """
     # MLX's scatter expects one destination index per source element.
     shape = [1] * x.ndim
     shape[dim] = index.shape[0]
@@ -417,7 +802,18 @@ def _index_copy(x: mx.array, dim: int, index: mx.array, source: mx.array) -> mx.
 
 
 def _index(x: mx.array, indices: Sequence[mx.array | None]) -> mx.array:
-    """Translate ATen's retained axes and integer-coordinate gathers."""
+    """Translate ATen's retained axes and integer-coordinate gathers.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        indices: Per-axis integer index arrays; None retains the axis with a full slice.
+
+    Output:
+        mx.array: Advanced-indexing result with MLX integer coordinate gathering.
+
+    Errors:
+        UnsupportedGraphError: An index uses boolean or noninteger tensor values.
+    """
     if any(index is not None and index.dtype not in (mx.int32, mx.int64) for index in indices):
         raise UnsupportedGraphError("advanced indexing requires integer tensors; boolean masks have data-dependent shapes")
     # ATen uses None to keep an axis. MLX's None would add an axis, so use a full slice.
@@ -425,14 +821,23 @@ def _index(x: mx.array, indices: Sequence[mx.array | None]) -> mx.array:
 
 
 def _prefix_select(x: mx.array, dim: int, index: mx.array) -> mx.array:
-    """Use a slice for an input the caller guarantees is a contiguous prefix."""
+    """Use a slice for an input the caller guarantees is a contiguous prefix.
+
+    Inputs:
+        x: Resolved MLX input array; not an FX node reference.
+        dim: Axis from which to read the populated prefix.
+        index: Index vector guaranteed by the caller to equal arange(index.size).
+
+    Output:
+        mx.array: First index.size entries along dim; index contents are not checked here.
+    """
     # The caller promises that this designated input is arange(index.size).
     return _slice(x, dim, 0, index.size)  # Read the contiguous prefix without a gather.
 
 
 # FX uses callable targets for our fused nodes and overload names for ATen nodes.
 # The table covers inference values. Autograd, storage aliases, and strides are out of scope.
-LOWERINGS: dict[str | Callable[..., object], Lowering] = {
+LOWERINGS: dict[str | Callable[..., object], LoweringFn] = {
     fused_attention: fused_attention,  # Run the recognized attention block as one MLX primitive.
     **{implementation: implementation for _, implementation in TRANSFORMER_RULES},  # Run fused transformer blocks.
     getitem: _tuple_getitem,  # FX uses Python getitem to unpack multi-output operators.
@@ -501,8 +906,19 @@ LOWERINGS: dict[str | Callable[..., object], Lowering] = {
 }
 
 
-def _lowering(node: Node) -> Lowering | None:
-    """Resolve an operator implementation and bind required export metadata."""
+def _lowering(node: Node) -> LoweringFn | None:
+    """Resolve an operator implementation and bind required export metadata.
+
+    Inputs:
+        node: FX operation node whose target identifies a registered implementation.
+
+    Output:
+        LoweringFn: MLX callable, optionally with captured result dtype bound for sub/where.
+        None: No implementation is registered for the node target.
+
+    Errors:
+        UnsupportedGraphError: A dtype-sensitive operation has an unsupported result dtype.
+    """
     # Fused nodes use callable identity; exported ATen nodes use overload names.
     implementation = LOWERINGS.get(node.target) or LOWERINGS.get(str(node.target))
     if implementation in (_sub, _where):

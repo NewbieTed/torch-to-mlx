@@ -10,6 +10,17 @@ from ..runtime.device import check_metal_gpu
 
 
 def main(argv=None):
+    """Build a saved MLX decoder artifact from command-line options.
+
+    Inputs:
+        argv: Command-line argument strings excluding the executable name; None reads process
+            arguments.
+
+    Output:
+        None: Writes the artifact and prints its JSON manifest.
+        Help/invalid arguments: argparse exits via SystemExit; failed execution propagates its
+            error.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--prompt-length", type=int, required=True)

@@ -16,28 +16,54 @@ from . import definitions as catalog, storage
 from .. import canonicalize as canonicalization
 from .. import metadata
 from ..capture import capture
-from ..types import DynamicShapes, JsonValue, PatternFunction, PatternManifest
+from ..types import DynamicShapes, JsonValue, PatternFn, PatternManifest
 from .matching import Pattern
 
 
 class _Module(torch.nn.Module):
     """Present a plain pattern function through torch.export's module interface."""
 
-    def __init__(self, function: PatternFunction) -> None:
-        """Keep the original callable available to the exporter."""
+    def __init__(self, function: PatternFn) -> None:
+        """Keep the original callable available to the exporter.
+
+        Inputs:
+            self: Instance providing the state and behavior described by this method.
+            function: Readable PyTorch pattern function presented through a module interface.
+
+        Output:
+            None: Registers the callable on this export wrapper.
+        """
         super().__init__()
         self.function = function
 
     def forward(self, *args: torch.Tensor) -> torch.Tensor:
-        """Execute the mathematical definition on the tracing inputs."""
+        """Execute the mathematical definition on the tracing inputs.
+
+        Inputs:
+            self: Instance providing the state and behavior described by this method.
+            args: Example PyTorch positional tensors passed to the stored pattern function.
+
+        Output:
+            torch.Tensor: Pattern computation result used to build its exported template.
+        """
         return self.function(*args)
 
 
-def _sources(function: PatternFunction, seen: set[PatternFunction] | None = None) -> list[tuple[str, ...]]:
-    """Fingerprint local helper source and referenced serializable configuration.
+def _sources(function: PatternFn, seen: set[PatternFn] | None = None) -> list[tuple[str, ...]]:
+    """Fingerprint local helper source and referenced serializable configuration.  The visited set
+        prevents cycles between helpers. PyTorch implementation changes are tracked separately
+        through its version in the build fingerprint.
 
-    The visited set prevents cycles between helpers. PyTorch implementation
-    changes are tracked separately through its version in the build fingerprint.
+    Inputs:
+        function: Pattern function or referenced local helper whose build dependencies are
+            inspected.
+        seen: Optional visited-callable set; None starts a new traversal, and supplied sets are
+            updated.
+
+    Output:
+        list[tuple[str, ...]]: Source/default/configuration descriptions used in the build
+            fingerprint.
+        Previously visited function: Returns [] to stop dependency cycles.
     """
     seen = set() if seen is None else seen
     if function in seen:
@@ -62,7 +88,15 @@ def _sources(function: PatternFunction, seen: set[PatternFunction] | None = None
 
 
 def _fingerprint(definition: catalog.Definition) -> str:
-    """Hash the pattern and shared tracing dependencies into its cache identity."""
+    """Hash the pattern and shared tracing dependencies into its cache identity.
+
+    Inputs:
+        definition: Registered pattern function, examples, name, and dynamic shape declarations.
+
+    Output:
+        str: SHA-256 identity of the definition, referenced sources, PyTorch version, and shared
+            build files.
+    """
     dependencies = (Path(__file__), Path(canonicalization.__file__), Path(storage.__file__),
                     Path(metadata.__file__),
                     Path(__file__).parent.parent / "rewrites" / "utils.py",
@@ -78,7 +112,16 @@ def _fingerprint(definition: catalog.Definition) -> str:
 
 
 def cache_directory() -> Path:
-    """Resolve the explicit override or the platform's user cache directory."""
+    """Resolve the explicit override or the platform's user cache directory.
+
+    Inputs:
+        None: Takes no explicit arguments.
+
+    Output:
+        Path: Expanded TORCH_TO_MLX_PATTERN_CACHE override when supplied.
+        Default: patterns under XDG_CACHE_HOME/torch-to-mlx or the platform user cache
+            directory.
+    """
     override = os.environ.get("TORCH_TO_MLX_PATTERN_CACHE")
     if override:
         return Path(override).expanduser()
@@ -92,11 +135,28 @@ def build_patterns(
     directory: str | Path | None = None,
     definitions: Iterable[catalog.Definition] | None = None,
 ) -> dict[str, Pattern]:
-    """Prepare every registered pattern and return a ready-to-use snapshot.
+    """Prepare every registered pattern and return a ready-to-use snapshot.  Valid content-
+        addressed files are loaded without being rewritten. Missing or damaged entries are
+        rebuilt here, before the optimizer receives the snapshot. The manifest advances only
+        after all requested patterns are ready.
 
-    Valid content-addressed files are loaded without being rewritten. Missing or
-    damaged entries are rebuilt here, before the optimizer receives the snapshot.
-    The manifest advances only after all requested patterns are ready.
+    Inputs:
+        directory: Optional cache directory; None resolves environment/platform defaults.
+        definitions: Optional registered definitions; None prepares the complete catalog, an
+            empty iterable prepares none.
+
+    Output:
+        dict[str, Pattern]: Named ready-to-use matcher snapshot, possibly empty.
+        Cache hit: Loads the graph without tracing; missing or invalid entries are rebuilt
+            before publication.
+
+    Errors:
+        ValueError: Duplicate pattern names. Export or storage errors propagate and stop
+            conversion.
+
+    Side effects:
+        Cache directory: Writes changed content-addressed graph files and atomically publishes
+            the completed manifest.
     """
     directory = cache_directory() if directory is None else Path(directory)
     definitions = catalog.definitions() if definitions is None else tuple(definitions)

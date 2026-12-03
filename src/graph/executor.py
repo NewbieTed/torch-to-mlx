@@ -16,7 +16,7 @@ from .operators import DTYPES, UnsupportedGraphError, _linear, _linear_unfused, 
 from .patterns import build_patterns
 from .rewrites.attention import fuse_attention, fused_attention
 from .rewrites.transformer import fuse_transformer_ops
-from .types import FusionCounts, LoweredValue, Lowering, PatternSet, Shape
+from .types import FusionCounts, LoweredValue, LoweringFn, PatternSet, Shape
 
 
 class MlxForward:
@@ -38,10 +38,33 @@ class MlxForward:
         shared_parameters: MutableMapping[torch.Tensor, mx.array] | None = None,
         patterns: PatternSet | None = None,
     ) -> None:
-        """Prepare the graph once and bind its constant tensors to MLX arrays.
+        """Prepare the graph once and bind its constant tensors to MLX arrays.  A conversion
+            session can supply shared_parameters and a prepared pattern snapshot so its prefill
+            and decode graphs reuse weights and build results.
 
-        A conversion session can supply shared_parameters and a prepared pattern
-        snapshot so its prefill and decode graphs reuse weights and build results.
+        Inputs:
+            self: Instance providing the state and behavior described by this method.
+            program: Fixed-shape exported program containing its graph, signature, and CPU
+                source tensors.
+            optimize_attention: Enable recognition and fusion of supported attention
+                computations.
+            optimize_transformer: Enable RMSNorm, rotary, SwiGLU, and soft-cap graph rewrites.
+            prefix_index_input: Optional user-input slot guaranteed to contain
+                arange(prefix_length), enabling prefix slices.
+            optimize_bias: Use addmm for linear bias; False keeps a separate addition for
+                comparison.
+            shared_parameters: Optional source-parameter -> MLX array table reused and populated
+                across captures.
+            patterns: Prepared matchers; None builds patterns if either graph rewrite pass is
+                enabled.
+
+        Output:
+            None: Prepares rewritten nodes, bound MLX tensors, input contracts, and fusion
+                counters.
+
+        Errors:
+            UnsupportedGraphError: Dynamic shapes, state mutation, unsupported nodes/dtypes, or
+                source tensors. Other export-contract errors propagate.
         """
         signature = program.graph_signature
         if program.range_constraints:
@@ -130,10 +153,24 @@ class MlxForward:
         }
 
     def __call__(self, *inputs: mx.array) -> tuple[LoweredValue, ...]:
-        """Replay the prepared nodes with concrete MLX inputs and return flat outputs.
+        """Replay the prepared nodes with concrete MLX inputs and return flat outputs.  Each call
+            gets a fresh value table. Cache tensors enter and leave as explicit values, while
+            the bound model parameters are reused.
 
-        Each call gets a fresh value table. Cache tensors enter and leave as
-        explicit values, while the bound model parameters are reused.
+        Inputs:
+            self: Instance providing the state and behavior described by this method.
+            inputs: Positional MLX user-input arrays in exported signature order; excludes bound
+                model state.
+
+        Output:
+            tuple[LoweredValue, ...]: Resolved flat graph outputs, including explicit cache
+                outputs when present.
+            Evaluation: MLX results remain lazy; callers materialize them with mx.eval or a host
+                read.
+
+        Errors:
+            ValueError: Wrong input count, shape, or dtype. UnsupportedGraphError: Operator
+                replay fails or no output exists.
         """
         if len(inputs) != len(self.inputs):
             raise ValueError(f"expected {len(self.inputs)} inputs, got {len(inputs)}")
@@ -158,7 +195,7 @@ class MlxForward:
                 args = cast(tuple[LoweredValue, ...], resolve(node.args, values.__getitem__))
                 kwargs = cast(dict[str, LoweredValue], resolve(node.kwargs, values.__getitem__))
                 try:
-                    implementation = cast(Lowering, (  # Swap only proven prefix gathers for slices.
+                    implementation = cast(LoweringFn, (  # Swap only proven prefix gathers for slices.
                         _prefix_select if node in self.prefix_selects else _lowering(node)
                     ))
                     if implementation is _linear and not self.optimize_bias:

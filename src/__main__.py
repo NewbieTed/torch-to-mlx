@@ -15,6 +15,17 @@ COMMANDS = {
 
 
 def main(argv=None):
+    """Dispatch the selected subcommand without importing unused command dependencies.
+
+    Inputs:
+        argv: Command-line argument strings excluding the executable name; None reads process
+            arguments.
+
+    Output:
+        None: Runs the selected command; empty argv or top-level help prints usage and returns.
+        Help/invalid arguments: argparse exits via SystemExit; failed execution propagates its
+            error.
+    """
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(
         prog="torch-to-mlx", description="Convert PyTorch inference graphs for MLX on Metal.",

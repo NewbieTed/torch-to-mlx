@@ -14,6 +14,18 @@ from ..runtime.device import check_metal_gpu
 
 
 def gpu_logits(program, token_ids):
+    """Run an exported logits graph on Metal and return host results.
+
+    Inputs:
+        program: Exported PyTorch logits graph lowered through MlxForward.
+        token_ids: CPU PyTorch token-ID tensor matching the graph input signature.
+
+    Output:
+        np.ndarray: Materialized MLX GPU logits for host-side comparison.
+
+    Errors:
+        RuntimeError: Metal probe fails; unsupported graph and MLX errors propagate.
+    """
     import mlx.core as mx
 
     from ..graph.executor import MlxForward
@@ -26,6 +38,17 @@ def gpu_logits(program, token_ids):
 
 
 def main(argv=None):
+    """Verify exported Qwen logits against PyTorch and optionally MLX.
+
+    Inputs:
+        argv: Command-line argument strings excluding the executable name; None reads process
+            arguments.
+
+    Output:
+        None: Prints graph and comparison results; --export-only returns before GPU comparison.
+        Help/invalid arguments: argparse exits via SystemExit; failed execution propagates its
+            error.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--local-files-only", action="store_true", help="Use the cached official model")
     parser.add_argument("--export-only", action="store_true", help="Check the graph in PyTorch without MLX")
