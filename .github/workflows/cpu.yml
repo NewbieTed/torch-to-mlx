@@ -1,0 +1,44 @@
+name: CPU validation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  capture-and-patterns:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install conversion dependencies without the Metal runtime
+        run: |
+          python - <<'PY'
+          import subprocess
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+          conversion = project["optional-dependencies"]["conversion"]
+          cpu = [dep for dep in project["dependencies"] if not dep.startswith("mlx==")]
+          pip = [sys.executable, "-m", "pip", "install"]
+          subprocess.run([*pip, "--index-url", "https://download.pytorch.org/whl/cpu",
+                          *[dep for dep in conversion if dep.startswith("torch==")]], check=True)
+          subprocess.run([*pip, *cpu, *conversion], check=True)
+          PY
+          python -m pip install --no-deps .
+      - name: Test installed package
+        run: |
+          python -m unittest discover -s tests -p 'test_pattern*.py'
+          python -m unittest discover -s tests -p 'test_capture.py'

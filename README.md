@@ -116,3 +116,45 @@ unverified. Saved artifacts currently specialize to fixed input shapes.
 
 Run the tests on Metal with
 `.venv/bin/python -m unittest discover -s tests`.
+
+## Validation and release criteria
+
+The CPU checks cover PyTorch capture, cache updates and pattern matching.
+They run offline after installation and require no Metal device.
+
+```sh
+python -m unittest discover -s tests -p 'test_pattern*.py'
+python -m unittest discover -s tests -p 'test_capture.py'
+```
+
+With the pinned Qwen2.5 checkpoint cached locally, set
+`TORCH_TO_MLX_TEST_CHECKPOINT=1` to include it in the capture tests.
+Each exported call must reproduce the eager wrapper exactly for identical
+inputs. Full-sequence recomputation can change floating-point reduction order.
+Check its logits against the configured tolerances and require identical
+greedy choices. The official checkpoint test never downloads weights.
+
+Before merging a change that can affect generated graphs or inference, run
+the full suite on Apple silicon and compare fresh exports of the base and
+candidate revisions. Run the following in each checkout with its own
+environment and a separate, unused artifact directory.
+
+```sh
+TORCH_TO_MLX_TEST_CHECKPOINT=1 python -m unittest discover -s tests
+torch-to-mlx generate --local-files-only --prompt 'What is the capital of France?' --compare
+torch-to-mlx export .venv/review --local-files-only --prompt-length 128 --capacity 256
+torch-to-mlx benchmark --saved .venv/review --prompt-length 128 --new-tokens 32 --trials 7
+```
+
+Keep the device, checkpoint, precision, prompt IDs, cache configuration and
+synchronization mode identical. Alternate base and candidate runs to limit
+thermal bias. Record both revisions, generated IDs, median time to first token
+in milliseconds and median decode tokens per second. Require matching tokens,
+no increase in TTFT and no decrease in decode throughput. If results fluctuate,
+repeat the paired runs and leave the change pending until resolved. Compare
+active-prefix exports separately when their behavior is affected.
+
+Keep architecture-specific calls in model adapters, mathematical patterns in
+the pattern catalog and kernel eligibility checks in rewrite selectors. For a
+new rewrite, test both a successful match and a near miss, then compare fused
+and unfused outputs on Metal. Keep PyTorch imports out of the saved runtime.
