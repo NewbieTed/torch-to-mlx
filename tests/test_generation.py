@@ -7,11 +7,13 @@ import torch
 
 from torch_to_mlx.models.qwen2 import TOKEN_IDS, load_model
 from torch_to_mlx.conversion.generation import generate_greedy
+from torch_to_mlx.graph.patterns import build_patterns
 
 
 class GenerationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        build_patterns()  # Prepare pattern exports before counting model captures in these tests.
         cls.model = load_model(tiny_random=True, local_files_only=True)
 
     def reference(self, prompt, count):

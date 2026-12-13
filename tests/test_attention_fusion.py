@@ -27,6 +27,68 @@ class Attention(torch.nn.Module):
 
 
 class AttentionFusionTests(unittest.TestCase):
+    def test_constant_buffer_scale_preserves_the_exported_input_signature(self):
+        class BufferedScale(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("divisor", torch.tensor(8.0))
+
+            def forward(self, q, k, v, mask):
+                scores = (q @ k.transpose(2, 3)) / self.divisor
+                return torch.softmax(scores + mask, -1, dtype=torch.float32) @ v
+
+        generator = torch.Generator().manual_seed(67)
+        args = (
+            torch.randn(1, 2, 3, 64, generator=generator),
+            torch.randn(1, 2, 5, 64, generator=generator),
+            torch.randn(1, 2, 5, 64, generator=generator), torch.zeros(1, 1, 3, 5),
+        )
+        model = BufferedScale()
+        executor = MlxForward(torch.export.export(model, args))
+        self.assertEqual(executor.fused_attention_count, 1)
+        (actual,) = executor(*(mx.array(value.numpy()) for value in args))
+        np.testing.assert_allclose(np.asarray(actual), model(*args).numpy(), atol=1e-5, rtol=1e-4)
+
+    def test_constant_score_scaling_variants_and_unsafe_boundaries(self):
+        class ScaledAttention(torch.nn.Module):
+            def __init__(self, variant):
+                super().__init__()
+                self.variant = variant
+
+            def forward(self, q, k, v, mask, divisor):
+                scores = q @ k.transpose(-1, -2)
+                if self.variant == "tensor_division":
+                    scores = scores / torch.full([], 8.0)
+                elif self.variant == "division_chain":
+                    scores = scores / torch.full([], 8.0) / 2.0
+                elif self.variant == "commuted_multiply":
+                    scores = 0.125 * scores
+                elif self.variant == "runtime_division":
+                    scores = scores / divisor
+                elif self.variant == "soft_cap":
+                    scores = (scores / 8.0).tanh() * 8.0
+                return torch.softmax(scores + mask, dim=-1) @ v
+
+        generator = torch.Generator().manual_seed(53)
+        q = torch.randn(1, 2, 3, 64, generator=generator)
+        k = torch.randn(1, 2, 5, 64, generator=generator)
+        v = torch.randn(k.shape, generator=generator)
+        mask = torch.zeros(1, 1, 3, 5)
+        mask[..., -1] = -torch.inf
+        for variant, count in (("tensor_division", 1), ("division_chain", 1),
+                               ("commuted_multiply", 1), ("runtime_division", 0), ("soft_cap", 0)):
+            with self.subTest(variant=variant):
+                model = ScaledAttention(variant)
+                executor = MlxForward(torch.export.export(model, (q, k, v, mask, torch.tensor(8.0))))
+                self.assertEqual(executor.fused_attention_count, count)
+                # Change runtime values after capture to catch accidental constant folding.
+                for divisor in (8.0, 4.0):
+                    inputs = (q, k, v, mask, torch.tensor(divisor))
+                    (actual,) = executor(*(mx.array(value.numpy()) for value in inputs))
+                    np.testing.assert_allclose(
+                        np.asarray(actual), model(*inputs).numpy(), atol=1e-5, rtol=1e-4,
+                    )
+
     def compare(self, kv_heads, softmax_axis, expected_sites):
         generator = torch.Generator().manual_seed(17)
         q = torch.randn(1, 6, 3, 64, generator=generator)
@@ -78,3 +140,39 @@ class AttentionFusionTests(unittest.TestCase):
                 np.testing.assert_allclose(np.asarray(actual), model(*args).numpy(), atol=1e-5, rtol=1e-4)
         runtime = MlxForward(torch.export.export(Attention(-1), (*args, causal)))
         self.assertEqual(runtime.causal_attention_count, 0)
+
+
+class DirectAttentionTests(unittest.TestCase):
+    def test_sdpa_matches_pytorch_across_masks_and_head_layouts(self):
+        class DirectAttention(torch.nn.Module):
+            def __init__(self, causal, grouped):
+                super().__init__()
+                self.causal = causal
+                self.grouped = grouped
+
+            def forward(self, q, k, v, mask=None):
+                return torch.nn.functional.scaled_dot_product_attention(
+                    q, k, v, mask, is_causal=self.causal, scale=0.2, enable_gqa=self.grouped,
+                )
+
+        generator = torch.Generator().manual_seed(43)
+        bool_mask = torch.ones((3, 5), dtype=torch.bool)
+        bool_mask[1] = False
+        additive = torch.zeros(3, 5).masked_fill(~bool_mask, -torch.inf)
+        cases = [
+            ((1, 4, 3, 64), (1, 4, 3, 64), 64, None, True, False),
+            ((1, 4, 3, 64), (1, 2, 5, 64), 64, None, True, True),
+            ((1, 4, 3, 64), (1, 4, 5, 64), 64, bool_mask, False, False),
+            ((1, 4, 3, 64), (1, 4, 5, 64), 64, additive, False, False),
+            ((4, 3, 64), (4, 5, 64), 16, additive, False, False),
+        ]
+        for q_shape, k_shape, v_width, mask, causal, grouped in cases:
+            with self.subTest(q=q_shape, k=k_shape, v_width=v_width, causal=causal, grouped=grouped):
+                q = torch.randn(q_shape, generator=generator)
+                k = torch.randn(k_shape, generator=generator)
+                v = torch.randn((*k_shape[:-1], v_width), generator=generator)
+                args = (q, k, v) if mask is None else (q, k, v, mask)
+                model = DirectAttention(causal, grouped)
+                executor = MlxForward(torch.export.export(model, args, strict=True))
+                (actual,) = executor(*(mx.array(value.numpy()) for value in args))
+                np.testing.assert_allclose(np.asarray(actual), model(*args).numpy(), atol=1e-5, rtol=1e-4)
