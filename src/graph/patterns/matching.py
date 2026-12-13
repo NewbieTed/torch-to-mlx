@@ -22,8 +22,35 @@ from ..types import (
     PatternArgument,
     PatternGraph,
     PatternMatch,
+    PatternMatcher,
 )
 from .storage import SHAPE_OPERATORS
+
+
+# Operator properties used by structural matching. This is the supported set of
+# binary ATen overloads whose operands may be swapped, not an exhaustive list of
+# mathematically commutative operations. Keyword options must still be checked:
+# add(x, y, alpha=a) computes x + a*y and is not generally symmetric when a != 1.
+# Commutativity permits swapping operands, not regrouping floating-point chains.
+COMMUTATIVE_BINARY_TARGETS: frozenset[str] = frozenset({
+    "aten.add.Tensor",
+    "aten.mul.Tensor",
+})
+
+
+_AXIS_ARGUMENTS = {"dim", "dim0", "dim1"}
+_OUTPUT_SHAPE_TARGETS = {"aten.expand.default", "aten.reshape.default"}
+
+
+def _relative_axes(value: object, ndim: int) -> tuple[int, ...] | None:
+    """Express valid axes from the right so the last dimension is always -1."""
+    axes = value if isinstance(value, (tuple, list)) else (value,)
+    result = []
+    for axis in axes:
+        if type(axis) is not int or not -ndim <= axis < ndim:
+            return None
+        result.append(axis if axis < 0 else axis - ndim)
+    return tuple(result)
 
 
 def _same_value(left: FxValue, right: FxValue) -> bool:
@@ -43,12 +70,16 @@ def _same_value(left: FxValue, right: FxValue) -> bool:
     return type(left) is type(right) and left == right
 
 
-class Pattern:
+class Pattern(PatternMatcher):
     """A cached operator graph used as a structural template.
 
-    JSON node references use the form {"node": name}. Placeholder nodes are
+    JSON node references use the form {"node": template_name}. Placeholder nodes are
     capture boundaries. Shape-expression nodes are evaluated during matching,
     and tensor-operation nodes identify the model computation being replaced.
+
+    match starts at the output anchor. _iter_matching_bindings dispatches one
+    argument, _iter_operator_bindings tries operator operand orders, and
+    _iter_argument_bindings carries consistent bindings across their inputs.
     """
 
     def __init__(self, graph: PatternGraph) -> None:
@@ -108,8 +139,8 @@ class Pattern:
         # each placeholder's input field. Unspecified inputs are discovered later;
         # no supplied inputs means an empty dictionary. These are not activations.
         initial = {
-            record["name"]: inputs[record["input"]] for record in self.nodes.values()
-            if record["op"] == "placeholder" and inputs is not None and record["input"] in inputs
+            template_node["name"]: inputs[template_node["input"]] for template_node in self.nodes.values()
+            if template_node["op"] == "placeholder" and inputs is not None and template_node["input"] in inputs
         }
         # Each yielded bindings dictionary describes a successful structural
         # match, including placeholder inputs and internal tensor operations.
@@ -118,17 +149,245 @@ class Pattern:
             # Expose only placeholder bindings, keyed by readable function
             # parameter names instead of template graph node names. A template
             # input may bind to an intermediate model node or a scalar literal.
-            values = {
-                record["input"]: bindings[name] for name, record in self.nodes.items()
-                if record["op"] == "placeholder"
+            input_bindings = {
+                template_node["input"]: bindings[template_name] for template_name, template_node in self.nodes.items()
+                if template_node["op"] == "placeholder"
             }
             # Reverse dependency order lets graph cleanup remove consumers before
             # their inputs. Shape arithmetic has no model nodes to remove.
-            matched = tuple(cast(Node, bindings[record["name"]]) for record in reversed(self.operations))
-            return values, matched
+            matched = tuple(cast(Node, bindings[template_node["name"]]) for template_node in reversed(self.operations))
+            return input_bindings, matched
         return None
 
-    def _evaluate(self, value: PatternArgument, bindings: PatternNodeBindings) -> FxValue:
+    def _iter_matching_bindings(
+        self,
+        template_argument: PatternArgument,
+        candidate_value: FxValue,
+        bindings: PatternNodeBindings,
+    ) -> Iterator[PatternNodeBindings]:
+        """Dispatch one argument comparison and yield its consistent bindings.
+
+        Inputs:
+            self: Prepared template supplying node records and recursive matching.
+            template_argument: Serialized node reference, nested argument list, or literal.
+            candidate_value: Corresponding model FX reference, container, or literal.
+            bindings: Existing template-node bindings constraining this search branch.
+        Output:
+            Iterator[PatternNodeBindings]: Bindings for each successful alternative; unchanged
+                comparisons can yield the supplied dictionary, while new entries use copies.
+            Empty iterator: Structure, constants, or shared bindings disagree, or a shape
+                expression cannot be evaluated. Failure does not yield None.
+        """
+        if isinstance(template_argument, dict):
+            template_name = template_argument["node"]
+            template_node = self.nodes[template_name]
+            if template_node["op"] == "call_function" and template_node.get("expression"):
+                try:
+                    evaluated = self._evaluate_shape_argument(template_argument, bindings)
+                    if _same_value(evaluated, candidate_value):
+                        yield bindings
+                except (KeyError, ValueError, IndexError, ZeroDivisionError):
+                    # Missing bindings or invalid shape math reject this candidate.
+                    pass
+                return
+            if template_name in bindings:
+                # Repeated references must identify the same model dependency.
+                if _same_value(bindings[template_name], candidate_value):
+                    yield bindings
+                return
+            if template_node["op"] == "placeholder":
+                # Stop at the template input boundary; do not inspect its producer.
+                yield {**bindings, template_name: candidate_value}
+                return
+            if template_node["op"] == "call_function":
+                yield from self._iter_operator_bindings(template_node, candidate_value, bindings)
+            return
+        if isinstance(template_argument, list):
+            if isinstance(candidate_value, (list, tuple)) and len(template_argument) == len(candidate_value):
+                argument_pairs = list(zip(template_argument, candidate_value, strict=True))
+                yield from self._iter_argument_bindings(argument_pairs, bindings)
+            return
+        if _same_value(template_argument, candidate_value):
+            yield bindings
+
+    def _iter_operator_bindings(
+        self,
+        template_node: OperationRecord,
+        candidate_value: FxValue,
+        bindings: PatternNodeBindings,
+    ) -> Iterator[PatternNodeBindings]:
+        """Check an operator and try its permitted operand orders.
+
+        Inputs:
+            self: Prepared template supplying operator records and argument matching.
+            template_node: Serialized tensor-operation record to recognize.
+            candidate_value: Model value that must be an FX function-call node to match.
+            bindings: Existing bindings before this template operator is added.
+        Output:
+            Iterator[PatternNodeBindings]: Bindings including the operator and all its inputs,
+                trying original operand order before any supported commuted alternative.
+            Empty iterator: Candidate category, operator, argument structure, or inputs differ.
+            Duplicate results: Equal operands can make both permitted orders yield the same bindings.
+        """
+        if (
+            not isinstance(candidate_value, Node)
+            or candidate_value.op != "call_function"
+            or str(candidate_value.target) != template_node["target"]
+        ):
+            return
+        if (
+            candidate_value.kwargs.keys() != template_node["kwargs"].keys()
+            or len(candidate_value.args) != len(template_node["args"])
+        ):
+            return
+        candidate_argument_orders = [cast(tuple[FxValue, ...], candidate_value.args)]
+        if template_node["target"] in COMMUTATIVE_BINARY_TARGETS and not candidate_value.kwargs:
+            candidate_argument_orders.append(cast(tuple[FxValue, ...], candidate_value.args[::-1]))
+        for candidate_arguments in candidate_argument_orders:
+            # Positional arguments align by index; keyword arguments align by name.
+            argument_pairs = list(zip(template_node["args"], candidate_arguments, strict=True))
+            argument_pairs.extend(
+                (template_node["kwargs"][key], cast(FxValue, candidate_value.kwargs[key]))
+                for key in candidate_value.kwargs
+            )
+            # Each operand-order branch starts with its own tentative operator binding.
+            candidate_bindings = {**bindings, template_node["name"]: candidate_value}
+            yield from self._iter_argument_bindings(
+                argument_pairs, candidate_bindings, operator=(template_node, candidate_value),
+            )
+
+    def _iter_argument_bindings(
+        self,
+        argument_pairs: ArgumentPairs,
+        bindings: PatternNodeBindings,
+        *,
+        operator: tuple[OperationRecord, Node] | None = None,
+    ) -> Iterator[PatternNodeBindings]:
+        """Match argument pairs in order, normalizing operator shapes after the first input.
+
+        Inputs:
+            self: Prepared pattern providing recursive matching and shape comparisons.
+            argument_pairs: Ordered (template argument, candidate FX argument) comparisons.
+            bindings: Existing template-node bindings shared across the comparisons.
+            operator: Optional (template operator record, candidate FX node) context for
+                shape checks. None performs ordinary list/remaining-argument matching.
+        Output:
+            Iterator[PatternNodeBindings]: Bindings satisfying every argument comparison.
+            Empty argument_pairs: Yields the supplied bindings once without adding entries.
+            Failure case: Yields nothing for inconsistent bindings or rejected shape checks;
+                another first-input alternative may still succeed through backtracking.
+        Side effects:
+            argument_pairs: Unchanged; shape normalization edits a branch-local copy.
+        """
+        if not argument_pairs:
+            yield bindings
+            return
+        template_argument, candidate_value = argument_pairs[0]
+        for candidate_bindings in self._iter_matching_bindings(
+            template_argument, candidate_value, bindings,
+        ):
+            remaining_pairs = list(argument_pairs)
+            if operator is not None:
+                template_node, candidate_node = operator
+                # The first input is bound before evaluating dependent dimensions.
+                # Keep the original pair available for input shape inspection.
+                if isinstance(candidate_node.target, torch._ops.OpOverload):
+                    if not self._normalize_shape_pairs(
+                        template_node, candidate_node, remaining_pairs, candidate_bindings,
+                    ):
+                        continue
+            # Omitting operator context prevents repeated normalization of the tail.
+            yield from self._iter_argument_bindings(remaining_pairs[1:], candidate_bindings)
+
+    def _normalize_shape_pairs(
+        self,
+        template_node: OperationRecord,
+        candidate_value: Node,
+        argument_pairs: ArgumentPairs,
+        bindings: PatternNodeBindings,
+    ) -> bool:
+        """Compare shape-sensitive arguments semantically and mark accepted comparisons.
+
+        Inputs:
+            self: Prepared template containing source dimension counts and shape expressions.
+            template_node: Serialized template operator with template_argument axes, sizes, or slice bounds.
+            candidate_value: Candidate FX node targeting an ATen overload; supplies model tensor metadata.
+            argument_pairs: Mutable template/candidate comparisons updated to skip accepted shape checks
+                or compare a requested shape against the model's actual output shape.
+            bindings: Known template-node bindings used to evaluate shape expressions.
+        Output:
+            bool: True if the applicable shape checks pass; ordinary arguments still need matching.
+            False: Required metadata is missing, axes/bounds are invalid or unequal, or slice
+                expressions cannot be evaluated. Operators needing no special checks return True.
+        Side effects:
+            argument_pairs: Accepted comparisons become (None, None); reshape/expand comparisons
+                receive concrete output dimensions. Partial edits may remain when False is returned.
+
+        Replacing a checked pair with (None, None) lets the remaining generic
+        argument traversal proceed without comparing its original syntax again.
+        """
+        # Obtain the input dimension count from the template and input shape from the model.
+        # Sequence-taking operators use the first tensor in their first argument.
+        # Metadata describes dimensions without computing tensor contents.
+        source, input_node = argument_pairs[0]
+        if isinstance(source, list):
+            if not source or not isinstance(input_node, (tuple, list)) or not input_node:
+                return False
+            source = source[0]
+            input_node = input_node[0]
+        ndim = self.nodes[source["node"]].get("ndim") if isinstance(source, dict) else None
+        shape = tensor_shape(input_node)
+        if template_node["target"] == "aten.transpose.int":
+            # Swapping axes a and b is the same operation as swapping b and a.
+            if not shape or ndim is None:
+                return False
+            expected = _relative_axes(template_node["args"][1:], ndim)
+            observed_axes = _relative_axes(candidate_value.args[1:], len(shape))
+            if expected is None or observed_axes is None or set(expected) != set(observed_axes):
+                return False
+            argument_pairs[1:3] = [(None, None), (None, None)]
+            return True
+        # ATen's schema names positional parameters (dim, size, etc.), letting
+        # these checks identify shape arguments without hardcoding their indices.
+        schema = cast(torch._ops.OpOverload, candidate_value.target)._schema.arguments
+        for index, argument in enumerate(schema[:len(template_node["args"])]):
+            template_argument, observed = argument_pairs[index]
+            if argument.name in _AXIS_ARGUMENTS and ndim is not None:
+                if not shape:
+                    return False
+                # Inserting an axis permits one more position than indexing an axis.
+                extra = int(template_node["target"] == "aten.unsqueeze.default")
+                expected = _relative_axes(template_argument, ndim + extra)
+                observed_axes = _relative_axes(observed, len(shape) + extra)
+                if expected is None or expected != observed_axes:
+                    return False
+                argument_pairs[index] = (None, None)
+            if argument.name in {"size", "shape"} and template_node["target"] in _OUTPUT_SHAPE_TARGETS:
+                # Metadata resolves inferred -1 extents. Compare the actual
+                # resulting shape against the template's evaluated expressions.
+                output_shape = tensor_shape(candidate_value)
+                if output_shape is None:
+                    return False
+                argument_pairs[index] = (template_argument, list(output_shape))
+        if template_node["target"] == "aten.slice.Tensor":
+            # Open ends, explicit ends, and negative bounds can select the same
+            # interval. Normalize both against the model's actual axis length.
+            try:
+                # Evaluate template start/end/step, then normalize both slices
+                # to concrete (start, stop, step) triples for the same axis length.
+                bounds = [cast(int | None, self._evaluate_shape_argument(value, bindings)) for value in template_node["args"][2:]]
+                extent = cast(tuple[int, ...], shape)[cast(int, candidate_value.args[1])]
+                left = slice(*bounds).indices(extent)
+                right = slice(*candidate_value.args[2:]).indices(extent)
+            except (KeyError, ValueError, IndexError, ZeroDivisionError, TypeError):
+                return False
+            if left != right:
+                return False
+            for index in range(2, len(template_node["args"])):
+                argument_pairs[index] = (None, None)
+        return True
+
+    def _evaluate_shape_argument(self, value: PatternArgument, bindings: PatternNodeBindings) -> FxValue:
         """Resolve a literal, bound node, or whitelisted integer shape expression.
 
         Inputs:
@@ -145,244 +404,23 @@ class Pattern:
             IndexError/ZeroDivisionError: A shape expression uses an invalid index or divisor.
         """
         if isinstance(value, list):
-            return [self._evaluate(item, bindings) for item in value]
+            return [self._evaluate_shape_argument(item, bindings) for item in value]
         if not isinstance(value, dict):
             return value
-        name = value["node"]
-        record = self.nodes[name]
-        if record["op"] != "call_function" or not record.get("expression"):
-            return bindings[name]
+        template_name = value["node"]
+        template_node = self.nodes[template_name]
+        if template_node["op"] != "call_function" or not template_node.get("expression"):
+            return bindings[template_name]
         # Resolve this shape expression's operands recursively. For example,
         # sym_size needs a bound tensor's graph reference and an axis, while
         # integer division needs dimensions already evaluated to integers.
-        args = [self._evaluate(item, bindings) for item in record["args"]]
-        if record["target"] == "aten.sym_size.int":
+        args = [self._evaluate_shape_argument(item, bindings) for item in template_node["args"]]
+        if template_node["target"] == "aten.sym_size.int":
             shape = tensor_shape(args[0])
             if not shape:
                 raise ValueError("shape expressions require a static nonempty tensor")
-            source = self.nodes[cast(NodeReference, record["args"][0])["node"]]
+            source = self.nodes[cast(NodeReference, template_node["args"][0])["node"]]
             # Interpret axes from the end so equivalent dimensions survive a
-            # different model rank, just as last-axis reduction matching does.
-            return shape[cast(int, args[1]) % source["rank"] - source["rank"]]
-        return SHAPE_OPERATORS[record["target"]](*cast(list[int], args))
-
-    def _iter_matching_bindings(self, expected: PatternArgument, actual: FxValue, bindings: PatternNodeBindings) -> Iterator[PatternNodeBindings]:
-        """Yield consistent bindings while recursively matching one argument.
-
-        Inputs:
-            self: Prepared template used to interpret expected node references.
-            expected: Serialized template argument: a literal, node reference, or nested list.
-            actual: Candidate model FX reference, literal, or container at the same argument position.
-            bindings: Existing template-node bindings constraining this matching branch.
-        Output:
-            Iterator[PatternNodeBindings]: Yields bindings for each successful alternative;
-                additions use new dictionaries, while unchanged matches may yield bindings itself.
-            Empty iterator: Argument mismatch, conflicting binding, or an unevaluable shape expression.
-                This generator does not return None as a failure result.
-
-        Generators retain alternatives until all downstream requirements pass.
-        Each candidate uses a new mapping, preserving earlier bindings on failure.
-        """
-        if isinstance(expected, dict):
-            # expected is a serialized edge; actual is the corresponding model
-            # FX argument. Resolve the edge to learn whether to bind an input,
-            # inspect an operator, or evaluate a shape expression.
-            name = expected["node"]
-            record = self.nodes[name]
-            if record["op"] == "call_function" and record.get("expression"):
-                try:
-                    if _same_value(self._evaluate(expected, bindings), actual):
-                        yield bindings
-                except (KeyError, ValueError, IndexError, ZeroDivisionError):
-                    # Missing bindings or invalid shape math reject this candidate.
-                    pass
-                return
-            if name in bindings:
-                # Repeated template references must resolve to the same model
-                # dependency, including shared inputs such as RMSNorm's x.
-                if _same_value(bindings[name], actual):
-                    yield bindings
-                return
-            if record["op"] == "placeholder":
-                # Capture the boundary without inspecting its producer. A later
-                # replacement check validates the captured value's requirements.
-                # Copy existing bindings and add this input. Independent copies
-                # let another operand-order choice be tried if this branch fails.
-                yield {**bindings, name: actual}
-                return
-            if record["op"] != "call_function":
-                return
-            if not isinstance(actual, Node) or actual.op != "call_function" or str(actual.target) != record["target"]:
-                return
-            if actual.kwargs.keys() != record["kwargs"].keys() or len(actual.args) != len(record["args"]):
-                return
-            # Candidate positional argument orders. Try the original order and,
-            # for supported commutative calls, the reversed order as an alternative.
-            choices = [cast(tuple[FxValue, ...], actual.args)]
-            if record["target"] in {"aten.add.Tensor", "aten.mul.Tensor"} and not actual.kwargs:
-                choices.append(cast(tuple[FxValue, ...], actual.args[::-1]))
-            for arguments in choices:
-                # Work list of (expected template argument, actual FX argument).
-                # Positional arguments align by index; keyword arguments align by
-                # name. _arguments binds the first input before checking shape math.
-                pairs = list(zip(record["args"], arguments, strict=True))
-                pairs.extend((record["kwargs"][key], cast(FxValue, actual.kwargs[key])) for key in actual.kwargs)
-                # Bind this internal template operator to the candidate FX node
-                # in a fresh dictionary before recursively checking its arguments.
-                for result in self._arguments(record, actual, pairs, {**bindings, name: actual}):
-                    yield result
-            return
-        if isinstance(expected, list):
-            if isinstance(actual, (list, tuple)) and len(expected) == len(actual):
-                yield from self._pairs(list(zip(expected, actual, strict=True)), bindings)
-            return
-        if _same_value(expected, actual):
-            yield bindings
-
-    def _pairs(self, pairs: ArgumentPairs, bindings: PatternNodeBindings) -> Iterator[PatternNodeBindings]:
-        """Combine child matches while carrying their shared-input constraints.
-
-        Inputs:
-            self: Prepared pattern providing recursive argument matching.
-            pairs: Remaining (serialized template argument, candidate FX argument) comparisons.
-            bindings: Existing template-node bindings shared across all comparisons.
-        Output:
-            Iterator[PatternNodeBindings]: Yields bindings satisfying every argument pair.
-            Empty-pairs case: Yields the supplied bindings once without adding entries.
-            Failure case: Yields nothing if no consistent combination matches all pairs.
-        """
-        if not pairs:
-            yield bindings
-            return
-        # Match one pair, then test the rest with each resulting set of bindings.
-        # A branch that yields nothing rejects that choice, allowing backtracking.
-        expected, actual = pairs[0]
-        for result in self._iter_matching_bindings(expected, actual, bindings):
-            yield from self._pairs(pairs[1:], result)
-
-    def _arguments(
-        self,
-        record: OperationRecord,
-        actual: Node,
-        pairs: ArgumentPairs,
-        bindings: PatternNodeBindings,
-    ) -> Iterator[PatternNodeBindings]:
-        """Bind the first input before comparing dependent axes, sizes, or slices.
-
-        Inputs:
-            self: Prepared pattern providing recursive and shape-aware argument checks.
-            record: Serialized template operator whose arguments are being matched.
-            actual: Candidate model FX operator node with matching target and argument structure.
-            pairs: Nonempty expected/actual comparisons, positional first and keywords afterward.
-            bindings: Existing bindings, including this template operator's candidate model node.
-        Output:
-            Iterator[PatternNodeBindings]: Yields bindings satisfying input, shape, and argument checks.
-            Failure case: Yields nothing when any required comparison rejects the candidate.
-        Side effects:
-            pairs: Remains unchanged; accepted comparisons are marked in a local list copy.
-        """
-        for current in self._iter_matching_bindings(*pairs[0], bindings):
-            # Local work-list copy: shape checks replace accepted comparisons
-            # with (None, None), an always-matching pair. Keep other branches intact.
-            remaining = list(pairs)
-            remaining[0] = (None, None)  # This pair has already matched and bound its dependencies.
-            if isinstance(actual.target, torch._ops.OpOverload):
-                if not self._shape_arguments(record, actual, remaining, current):
-                    continue
-            yield from self._pairs(remaining, current)
-
-    def _shape_arguments(
-        self,
-        record: OperationRecord,
-        actual: Node,
-        pairs: ArgumentPairs,
-        bindings: PatternNodeBindings,
-    ) -> bool:
-        """Compare shape-sensitive arguments semantically and mark accepted pairs.
-
-        Inputs:
-            self: Prepared template containing source ranks and shape expressions.
-            record: Serialized template operator with expected axes, sizes, or slice bounds.
-            actual: Candidate FX node targeting an ATen overload; supplies model tensor metadata.
-            pairs: Mutable expected/actual comparisons updated to skip accepted shape checks
-                or compare a requested shape against the model's actual output shape.
-            bindings: Known template-node bindings used to evaluate shape expressions.
-        Output:
-            bool: True if the applicable shape checks pass; ordinary arguments still need matching.
-            False: Required metadata is missing, axes/bounds are invalid or unequal, or slice
-                expressions cannot be evaluated. Operators needing no special checks return True.
-        Side effects:
-            pairs: Accepted comparisons become (None, None); reshape/expand comparisons
-                receive concrete output dimensions. Partial edits may remain when False is returned.
-
-        Replacing a checked pair with (None, None) lets the remaining generic
-        argument traversal proceed without comparing its original syntax again.
-        """
-        # Obtain input rank from the template and input shape from the model.
-        # Sequence-taking operators use the first tensor in their first argument.
-        # Metadata describes dimensions without computing tensor contents.
-        source = record["args"][0]
-        if isinstance(source, list):
-            source = source[0]
-        rank = self.nodes[source["node"]].get("rank") if isinstance(source, dict) else None
-        input_node = actual.args[0][0] if isinstance(actual.args[0], (tuple, list)) else actual.args[0]
-        shape = tensor_shape(input_node)
-        if record["target"] == "aten.transpose.int":
-            # Swapping axes a and b is the same operation as swapping b and a.
-            if not shape or rank is None:
-                return False
-            transpose_expected = cast(list[int], record["args"][1:])
-            transpose_observed = cast(tuple[int, ...], actual.args[1:])
-            if not all(type(axis) is int and -len(shape) <= axis < len(shape) for axis in transpose_observed):
-                return False
-            if {axis % rank - rank for axis in transpose_expected} != {axis % len(shape) - len(shape) for axis in transpose_observed}:
-                return False
-            pairs[1:3] = [(None, None), (None, None)]
-            return True
-        # ATen's schema names positional parameters (dim, size, etc.), letting
-        # these checks identify shape arguments without hardcoding their indices.
-        schema = cast(torch._ops.OpOverload, actual.target)._schema.arguments
-        for index, argument in enumerate(schema[:len(record["args"])]):
-            expected, observed = pairs[index]
-            if argument.name in {"dim", "dim0", "dim1"} and rank is not None:
-                if not shape:
-                    return False
-                # Inserting an axis permits one more position than indexing an axis.
-                extra = int(record["target"] == "aten.unsqueeze.default")
-                # Normalize scalar/list axis arguments to lists, then compare
-                # axes relative to the end of each input's rank (last axis is -1).
-                expected_axes = cast(list[int], expected if isinstance(expected, list) else [expected])
-                observed_axes = cast(list[int] | tuple[int, ...], observed if isinstance(observed, (list, tuple)) else [observed])
-                if not all(type(axis) is int and -(rank + extra) <= axis < rank + extra for axis in expected_axes):
-                    return False
-                if not all(type(axis) is int and -(len(shape) + extra) <= axis < len(shape) + extra for axis in observed_axes):
-                    return False
-                if [axis % (rank + extra) - rank - extra for axis in expected_axes] != [
-                    axis % (len(shape) + extra) - len(shape) - extra for axis in observed_axes
-                ]:
-                    return False
-                pairs[index] = (None, None)
-            if argument.name in {"size", "shape"} and record["target"] in {"aten.expand.default", "aten.reshape.default"}:
-                # Metadata resolves inferred -1 extents. Compare the actual
-                # resulting shape against the template's evaluated expressions.
-                output_shape = tensor_shape(actual)
-                if output_shape is None:
-                    return False
-                pairs[index] = (expected, list(output_shape))
-        if record["target"] == "aten.slice.Tensor":
-            # Open ends, explicit ends, and negative bounds can select the same
-            # interval. Normalize both against the model's actual axis length.
-            try:
-                # Evaluate template start/end/step, then normalize both slices
-                # to concrete (start, stop, step) triples for the same axis length.
-                bounds = [cast(int | None, self._evaluate(value, bindings)) for value in record["args"][2:]]
-                extent = cast(tuple[int, ...], shape)[cast(int, actual.args[1])]
-                left = slice(*bounds).indices(extent)
-                right = slice(*actual.args[2:]).indices(extent)
-            except (KeyError, ValueError, IndexError, ZeroDivisionError):
-                return False
-            if left != right:
-                return False
-            for index in range(2, len(record["args"])):
-                pairs[index] = (None, None)
-        return True
+            # different number of model tensor dimensions, just as last-axis reduction matching does.
+            return shape[cast(int, args[1]) % source["ndim"] - source["ndim"]]
+        return SHAPE_OPERATORS[template_node["target"]](*cast(list[int], args))

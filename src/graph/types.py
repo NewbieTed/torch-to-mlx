@@ -320,12 +320,12 @@ type JsonValue = (
 class BaseRecord(TypedDict):
     """Shared fields inherited by every serialized node kind.
 
-    name identifies the node within its graph. rank is available when export
-    supplies tensor metadata and lets matching interpret axes relative to rank.
+    name identifies the node within its graph. ndim is available when export
+    supplies tensor metadata and lets matching interpret axes relative to ndim.
     """
 
     name: str  # Graph-local identifier of this serialized node.
-    rank: NotRequired[int]  # Tensor rank, when export metadata supplies it.
+    ndim: NotRequired[int]  # Number of tensor dimensions, when export metadata supplies it.
 
 
 class InputRecord(BaseRecord):

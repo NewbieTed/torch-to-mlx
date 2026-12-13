@@ -54,5 +54,3 @@ class ExportCache:
                 values.index_select(2, self.visible_positions),  # Read the same token range for values.
             )
         return keys, values
-
-

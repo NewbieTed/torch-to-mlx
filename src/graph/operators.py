@@ -206,7 +206,7 @@ def _expand(x: mx.array, size: Sequence[int], *, implicit: bool = False) -> mx.a
         mx.array: Broadcast input with retained extents resolved.
 
     Errors:
-        UnsupportedGraphError: Requested rank is too small or a new leading axis uses -1;
+        UnsupportedGraphError: Requested dimension count is too small or a new leading axis uses -1;
             incompatible broadcasts also fail.
     """
     leading = len(size) - x.ndim
@@ -703,7 +703,7 @@ def _sdpa(
     scale: float | None = None,
     enable_gqa: bool = False,
 ) -> mx.array:
-    """Lower direct PyTorch SDPA while preserving its inference semantics.  Compatible rank-four
+    """Lower direct PyTorch SDPA while preserving its inference semantics.  Compatible four-dimensional
         layouts use MLX fast attention. Other batch layouts and value widths use a
         matmul/softmax fallback. Rectangular causal masks follow PyTorch's upper-left alignment,
         and fully excluded rows return zeros.
@@ -722,7 +722,7 @@ def _sdpa(
     Output:
         mx.array: Attention output with query positions and value feature width.
         Fully excluded rows: Return zeros; rectangular causal masks use upper-left alignment.
-        Layout variants: Compatible rank-four inputs use fast attention; others use
+        Layout variants: Compatible four-dimensional inputs use fast attention; others use
             matmul/softmax.
 
     Errors:

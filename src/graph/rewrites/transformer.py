@@ -198,7 +198,7 @@ def _rotary_half(node: Node, *, pattern: PatternMatcher) -> RewriteMatch | None:
     Output:
         RewriteMatch: Ordered original FX inputs/literals and consumer-first internal cleanup
             nodes, excluding the anchor.
-        None: Pattern matching fails or FP32 structure, rank-four input, even feature width, and
+        None: Pattern matching fails or FP32 structure, four-dimensional input, even feature width, and
             head-broadcast angle shapes requirements are not met.
     """
     match = pattern.match(node)

@@ -124,6 +124,6 @@ def canonicalize(graph: Graph) -> Graph:
             axes = node.args[1]
             if shape and axes and all(-len(shape) <= axis < len(shape) for axis in axes):
                 positive_axes = [axis % len(shape) for axis in axes]
-                node.args = (node.args[0], positive_axes, *node.args[2:])  # Resolve axes using the captured rank.
+                node.args = (node.args[0], positive_axes, *node.args[2:])  # Resolve axes using the captured dimension count.
     graph.lint()
     return graph

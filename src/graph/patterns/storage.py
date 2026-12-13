@@ -29,7 +29,7 @@ from ..types import (
 )
 
 
-FORMAT_VERSION: int = 2
+FORMAT_VERSION: int = 3
 # Shape expressions are data interpreted through this explicit operator table.
 # Cached JSON never supplies executable Python or arbitrary callable names.
 SHAPE_OPERATORS: dict[str, Callable[[int, int], int]] = {
@@ -74,7 +74,7 @@ def _argument(value: FxValue) -> PatternArgument:
 
 
 def encode_graph(graph: Graph, names: Iterator[str]) -> PatternGraph:
-    """Serialize graph order and input names while retaining rank metadata.  Tensor operations form
+    """Serialize graph order and input names while retaining ndim metadata.  Tensor operations form
         the structural pattern. Integer shape operations are marked for evaluation against
         captured model inputs during matching.
 
@@ -116,7 +116,7 @@ def encode_graph(graph: Graph, names: Iterator[str]) -> PatternGraph:
             raise ValueError(f"unsupported pattern node {node.format_node()}")
         value = node.meta.get("val")
         if isinstance(value, torch.Tensor):
-            record["rank"] = value.ndim
+            record["ndim"] = value.ndim
         nodes.append(record)
     return nodes
 

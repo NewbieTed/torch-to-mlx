@@ -108,7 +108,7 @@ class PatternBuildTests(unittest.TestCase):
             def forward(self, x, weight):
                 return (weight * x) * torch.rsqrt((x * x).mean(-1, keepdim=True) + 0.003)
 
-        # Preserve the grouping in the registered pattern while varying the rank.
+        # Preserve the grouping in the registered pattern while varying the number of dimensions.
         class GroupedNormalize(torch.nn.Module):
             def forward(self, x, weight):
                 return weight * (x * torch.rsqrt((x * x).mean(-1, keepdim=True) + 0.003))
@@ -128,3 +128,18 @@ class PatternBuildTests(unittest.TestCase):
                         self.assertEqual(result is not None, expected)
                         if result is not None:
                             self.assertEqual(result[0]["epsilon"], 0.003)
+
+    def test_format_upgrade_builds_a_new_snapshot(self):
+        registered = definitions()[:1]
+        current = builder.storage.FORMAT_VERSION
+        with TemporaryDirectory() as root:
+            with patch.object(builder.storage, "FORMAT_VERSION", current - 1):
+                builder.build_patterns(root, registered)
+                previous = self.manifest(root)["patterns"]
+            builder.build_patterns(root, registered)
+            manifest = self.manifest(root)
+            self.assertEqual(manifest["format"], current)
+            self.assertNotEqual(manifest["patterns"], previous)
+            entry = manifest["patterns"][registered[0].name]
+            graph = load_graph(Path(root) / entry["file"], entry["fingerprint"])
+            self.assertEqual(graph[0]["ndim"], registered[0].examples[0].ndim)
